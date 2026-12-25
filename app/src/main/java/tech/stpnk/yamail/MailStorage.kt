@@ -13,6 +13,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class MailStorage(context: Context) {
+    companion object { private val accountLock = Any() }
     private val preferences = context.getSharedPreferences("mail", Context.MODE_PRIVATE)
 
     private fun key(): SecretKey {
@@ -43,25 +44,23 @@ class MailStorage(context: Context) {
         check(preferences.edit().putString(name, encrypted).commit()) { "Не удалось сохранить данные на устройстве" }
     }
 
-    @Synchronized fun accounts(): List<MailAccount> {
+    fun accounts(): List<MailAccount> = synchronized(accountLock) {
         val array = JSONArray(read("accounts") ?: "[]")
-        return (0 until array.length()).map { array.getJSONObject(it).let { account ->
-            MailAccount(account.getString("id"), account.getString("email"), account.getString("secret"), account.optBoolean("oauth"), account.optLong("expiresAt"))
-        } }
+        (0 until array.length()).map { MailAccount.fromJson(array.getJSONObject(it)) }
     }
 
-    @Synchronized fun saveAccount(account: MailAccount) {
+    fun saveAccount(account: MailAccount): Unit = synchronized(accountLock) {
         val list = accounts().filterNot { it.id == account.id || it.email.equals(account.email, true) } + account
         val array = JSONArray()
-        list.forEach { array.put(accountJson(it)) }
+        list.forEach { array.put(it.toJson()) }
         write("accounts", array.toString())
         activeId = account.id
     }
 
-    @Synchronized fun removeAccount(id: String) {
+    fun removeAccount(id: String): Unit = synchronized(accountLock) {
         val remaining = accounts().filterNot { it.id == id }
         val array = JSONArray()
-        remaining.forEach { array.put(accountJson(it)) }
+        remaining.forEach { array.put(it.toJson()) }
         write("accounts", array.toString())
         val editor = preferences.edit()
         preferences.all.keys.filter { it.startsWith("$id:") }.forEach { editor.remove(it) }
@@ -76,10 +75,14 @@ class MailStorage(context: Context) {
         get() = preferences.getBoolean("notifications", false)
         set(value) { preferences.edit().putBoolean("notifications", value).apply() }
 
-    fun state(id: String): NewMailState? = read("$id:sync")?.let { JSONObject(it).let { obj ->
-        NewMailState(obj.getLong("validity"), obj.getLong("uid"))
-    } }
-    fun setState(id: String, state: NewMailState) = write("$id:sync", JSONObject().put("validity", state.validity).put("uid", state.lastUid).toString())
+    fun state(id: String): NewMailState? {
+        val json = JSONObject(read("$id:sync") ?: return null)
+        if (!json.has("accountUid")) return null
+        val ids = json.getJSONArray("knownIds")
+        return NewMailState(json.getString("accountUid"), (0 until ids.length()).map { ids.getString(it) }, json.getLong("newestDate"))
+    }
+    fun setState(id: String, state: NewMailState) = write("$id:sync", JSONObject().put("accountUid", state.accountUid)
+        .put("knownIds", JSONArray(state.knownIds)).put("newestDate", state.newestDate).toString())
     fun signature(id: String): String = read("$id:signature") ?: ""
     fun setSignature(id: String, text: String) = write("$id:signature", text)
 
@@ -93,33 +96,28 @@ class MailStorage(context: Context) {
         .put("uncertain", draft.uncertain).apply { draft.signature?.let { put("signature", it) } }.toString())
     fun clearDraft(id: String) { preferences.edit().remove("$id:draft").apply() }
 
-    fun oauthAttempt(): OAuthAttempt? = read("oauth-attempt")?.let { text ->
-        val json = JSONObject(text)
-        OAuthAttempt(json.getString("clientId"), json.getString("email"), json.getString("verifier"),
-            json.getString("state"), json.getLong("createdAt"))
+    fun refreshCookies(id: String, uid: String, cookies: String): Unit = synchronized(accountLock) {
+        val accounts = accounts()
+        if (accounts.none { it.id == id && it.webUid == uid && it.hasWebSession }) return
+        write("accounts", JSONArray().apply {
+            accounts.forEach { put(if (it.id == id && it.webUid == uid) it.copy(cookies = cookies).toJson() else it.toJson()) }
+        }.toString())
     }
-    fun saveOAuthAttempt(attempt: OAuthAttempt) = write("oauth-attempt", JSONObject().put("clientId", attempt.clientId)
-        .put("email", attempt.email).put("verifier", attempt.verifier).put("state", attempt.state)
-        .put("createdAt", attempt.createdAt).toString())
-    fun clearOAuthAttempt() { check(preferences.edit().remove("oauth-attempt").commit()) { "Не удалось завершить локальный вход" } }
 
     fun cache(id: String, folder: String, page: MailPage) {
         val rows = JSONArray()
-        page.messages.take(100).forEach { rows.put(JSONObject().put("uid", it.ref.uid).put("from", it.from).put("subject", it.subject)
-            .put("date", it.date).put("unread", it.unread).put("important", it.important).put("attachment", it.attachment)) }
-        write("$id:cache", JSONObject().put("folder", folder).put("validity", page.validity).put("rows", rows).toString())
+        page.messages.take(100).forEach { rows.put(JSONObject().put("mid", it.ref.mid).put("fid", it.ref.folder).put("from", it.from).put("subject", it.subject)
+            .put("date", it.date).put("unread", it.unread).put("important", it.important).put("attachment", it.attachment)
+            .put("snippet", it.snippet).put("count", it.count)) }
+        write("$id:cache", JSONObject().put("webVersion", 1).put("folder", folder).put("rows", rows).toString())
     }
     fun cached(id: String, folder: String): MailPage? {
         val json = JSONObject(read("$id:cache") ?: return null)
-        if (json.getString("folder") != folder) return null
-        val validity = json.getLong("validity")
+        if (json.optInt("webVersion") != 1 || json.getString("folder") != folder) return null
         val rows = json.getJSONArray("rows")
-        return MailPage(validity, (0 until rows.length()).map { rows.getJSONObject(it).let { row ->
-            MailSummary(MailRef(folder, validity, row.getLong("uid")), row.getString("from"), row.getString("subject"),
-                row.getLong("date"), row.getBoolean("unread"), row.getBoolean("important"), row.getBoolean("attachment"))
+        return MailPage((0 until rows.length()).map { rows.getJSONObject(it).let { row ->
+            MailSummary(MailRef(row.getString("fid"), row.getString("mid")), row.getString("from"), row.getString("subject"),
+                row.getLong("date"), row.getBoolean("unread"), row.getBoolean("important"), row.getBoolean("attachment"), row.optString("snippet"), row.optInt("count", 1))
         } }, false)
     }
-
-    private fun accountJson(account: MailAccount) = JSONObject().put("id", account.id).put("email", account.email)
-        .put("secret", account.secret).put("oauth", account.oauth).put("expiresAt", account.expiresAt)
 }

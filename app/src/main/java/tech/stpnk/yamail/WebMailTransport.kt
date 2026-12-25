@@ -1,0 +1,113 @@
+package tech.stpnk.yamail
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.HttpCookie
+import java.net.URI
+import java.net.URL
+import java.net.URLEncoder
+import javax.net.ssl.HttpsURLConnection
+
+class WebSessionRequiredException : IOException("Нужно снова войти в веб-почту Яндекса")
+class WebMailException(message: String) : IOException(message)
+
+class WebProfile(private val json: JSONObject) {
+    fun model(operation: String): String = json.getJSONObject("models").getString(operation)
+    fun action(operation: String): String = json.getJSONObject("actions").getString(operation)
+    fun value(name: String): String = json.getString(name)
+    companion object {
+        fun load(context: Context) = WebProfile(context.assets.open("mail-profile.json").bufferedReader().use { JSONObject(it.readText()) })
+    }
+}
+
+interface MailTransport {
+    val cookies: String
+    fun post(path: String, json: JSONObject): JSONObject
+    fun form(path: String, fields: Map<String, String>): JSONObject
+    fun download(path: String): ByteArray
+    fun validated(uid: String) {}
+}
+
+object MailWebOrigin {
+    const val BASE = "https://mail.yandex.ru"
+    const val INBOX = "$BASE/touch/"
+    val LOGIN = "https://passport.yandex.ru/auth?retpath=" + URLEncoder.encode(INBOX, "UTF-8")
+    fun isMail(url: String): Boolean = try {
+        val uri = URI(url)
+        uri.scheme == "https" && uri.host == "mail.yandex.ru" && uri.port in listOf(-1, 443) && uri.rawUserInfo == null
+    } catch (_: java.net.URISyntaxException) { false }
+    fun relative(path: String): String {
+        require(path.startsWith('/') && !path.startsWith("//") && isMail(BASE + path)) { "Недопустимый адрес почтового запроса" }
+        return BASE + path
+    }
+    fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+}
+
+class BrowserMailTransport(private val account: MailAccount, private val storage: MailStorage) : MailTransport {
+    override var cookies: String = account.cookies
+        private set
+
+    override fun validated(uid: String) { storage.refreshCookies(account.id, uid, cookies) }
+    override fun post(path: String, json: JSONObject): JSONObject = requestJson(path, json.toString().toByteArray(Charsets.UTF_8), "application/json")
+    override fun form(path: String, fields: Map<String, String>): JSONObject = requestJson(path,
+        fields.entries.joinToString("&") { MailWebOrigin.encode(it.key) + "=" + MailWebOrigin.encode(it.value) }.toByteArray(Charsets.UTF_8), "application/x-www-form-urlencoded")
+    override fun download(path: String): ByteArray = request(path, null, "", 20 * 1024 * 1024)
+
+    private fun requestJson(path: String, bytes: ByteArray, type: String): JSONObject {
+        val response = request(path, bytes, type, 8 * 1024 * 1024).toString(Charsets.UTF_8)
+        return try { JSONObject(response) } catch (_: org.json.JSONException) { throw WebMailException("Веб-почта вернула неожиданный ответ. Повторите вход.") }
+    }
+
+    private fun request(path: String, bytes: ByteArray?, type: String, limit: Int): ByteArray {
+        val connection = URL(MailWebOrigin.relative(path)).openConnection() as HttpsURLConnection
+        try {
+            connection.instanceFollowRedirects = false; connection.connectTimeout = 15000; connection.readTimeout = 25000
+            require(!cookies.contains('\r') && !cookies.contains('\n'))
+            connection.setRequestProperty("Cookie", cookies)
+            connection.setRequestProperty("Origin", MailWebOrigin.BASE)
+            connection.setRequestProperty("Referer", MailWebOrigin.INBOX)
+            connection.setRequestProperty("Accept", "application/json, */*")
+            if (account.userAgent.isNotBlank()) connection.setRequestProperty("User-Agent", account.userAgent)
+            if (bytes != null) {
+                connection.requestMethod = "POST"; connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "$type; charset=utf-8")
+                connection.setFixedLengthStreamingMode(bytes.size); connection.outputStream.use { it.write(bytes) }
+            }
+            val status = connection.responseCode
+            if (status in listOf(301, 302, 303, 307, 308, 401, 403)) throw WebSessionRequiredException()
+            if (status != 200) throw WebMailException("Веб-почта временно недоступна (HTTP $status)")
+            val renewed = connection.headerFields.filterKeys { it.equals("Set-Cookie", true) }.values.flatten()
+            cookies = mergeCookies(cookies, renewed)
+            return connection.inputStream.use { stream ->
+                val result = ByteArrayOutputStream()
+                val buffer = ByteArray(16384)
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    if (result.size() + count > limit) throw WebMailException("Ответ или вложение превышает допустимый размер")
+                    result.write(buffer, 0, count)
+                }
+                result.toByteArray()
+            }
+        } finally { connection.disconnect() }
+    }
+
+    companion object {
+        internal fun mergeCookies(previous: String, headers: List<String>): String {
+            val values = linkedMapOf<String, String>()
+            previous.split(';').forEach { item ->
+                val pair = item.trim().split('=', limit = 2)
+                if (pair.size == 2) values[pair[0]] = pair[1]
+            }
+            for (header in headers) for (cookie in HttpCookie.parse(header)) {
+                val domain = cookie.domain?.trimStart('.')
+                if (domain != null && !("mail.yandex.ru" == domain || "mail.yandex.ru".endsWith(".$domain"))) continue
+                if (cookie.path != null && !"/".startsWith(cookie.path)) continue
+                if (cookie.maxAge == 0L) values.remove(cookie.name) else values[cookie.name] = cookie.value
+            }
+            return values.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        }
+    }
+}

@@ -34,18 +34,15 @@ class MainActivityTest {
     private fun click(text: String) { views().first { (it as? TextView)?.text?.toString() == text }.performClick() }
     private fun openDemo() { click("Посмотреть интерфейс без входа") }
 
-    @Test fun loginOpensWithoutCredentialsOrNetwork() {
-        assertTrue(views().any { (it as? EditText)?.hint == "Пароль приложения" })
-        assertTrue(views().any { (it as? TextView)?.text == "Войти через Яндекс ID" })
+    @Test fun loginHasNoPasswordOrCodeFields() {
+        assertFalse(views().any { it is EditText })
+        assertTrue(views().any { (it as? TextView)?.text == "Войти в Яндекс Почту" })
     }
-    @Test fun oauthRequiresConfigurationAndAnEmail() {
-        click("Войти через Яндекс ID")
-        val message = ShadowAlertDialog.getLatestAlertDialog().findViewById<TextView>(android.R.id.message).text.toString()
-        if (BuildConfig.YANDEX_CLIENT_ID.isBlank()) {
-            assertTrue(message.contains("собственная регистрация"))
-        } else {
-            assertTrue(message.contains("Укажите полный адрес"))
-        }
+    @Test fun loginStartsInternalBrowserActivity() {
+        click("Войти в Яндекс Почту")
+        val intent = org.robolectric.Shadows.shadowOf(activity).nextStartedActivity
+        assertEquals(WebLoginActivity::class.java.name, intent.component?.className)
+        assertNull(intent.data)
     }
     @Test fun demoInboxReaderAndBackWork() {
         openDemo()

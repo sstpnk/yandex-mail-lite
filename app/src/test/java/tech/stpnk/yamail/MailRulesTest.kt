@@ -1,25 +1,20 @@
 package tech.stpnk.yamail
-
 import org.junit.Assert.*
 import org.junit.Test
-
 class MailRulesTest {
-    @Test fun firstSyncDoesNotNotifyOldMail() {
-        assertTrue(MailRules.newUids(null, 10, listOf(1, 2, 30)).isEmpty())
+    private fun message(id: String, date: Long = 100, unread: Boolean = true) = MailSummary(MailRef("in", id), "Sender", "Subject", date, unread, false, false)
+    @Test fun firstSyncDoesNotNotifyOldMail() { assertTrue(MailRules.newMessages(null, "1", listOf(message("old"))).isEmpty()) }
+    @Test fun changedAccountDoesNotNotifyOldMail() { assertTrue(MailRules.newMessages(NewMailState("1", emptyList(), 0), "2", listOf(message("old"))).isEmpty()) }
+    @Test fun reorderingAndDuplicatesDoNotReplayNotifications() {
+        val result = MailRules.newMessages(NewMailState("1", listOf("a"), 100), "1", listOf(message("b"), message("a"), message("b"), message("read", unread = false), message("older", 99)))
+        assertEquals(listOf("b"), result.map { it.ref.mid })
     }
-    @Test fun recreatedFolderDoesNotNotifyOldMail() {
-        assertTrue(MailRules.newUids(NewMailState(10, 5), 11, listOf(100, 101)).isEmpty())
+    @Test fun emptyMailboxPreservesWatermark() {
+        val before = NewMailState("1", listOf("old"), 100)
+        assertEquals(before, MailRules.nextState("1", emptyList(), before))
     }
-    @Test fun repeatedSyncOnlyReturnsNewUniqueUids() {
-        assertEquals(listOf(8L, 9L), MailRules.newUids(NewMailState(10, 7), 10, listOf(9, 7, 8, 8)))
-    }
-    @Test fun shrinkingMailboxDoesNotReplayNotifications() {
-        assertTrue(MailRules.newUids(NewMailState(10, 100), 10, listOf(4, 5)).isEmpty())
-    }
-    @Test(expected = IllegalStateException::class) fun staleReferenceCannotChangeAnotherMessage() {
-        MailRules.checkValidity(100, 101)
-    }
-    @Test fun emptyMailboxDoesNotReplay() {
-        assertTrue(MailRules.newUids(NewMailState(1, 40), 1, emptyList()).isEmpty())
+    @Test fun historyIsBoundedAndDatesNeverRegress() {
+        val state = MailRules.nextState("1", (0..600).map { message("m$it", 50) }, NewMailState("1", listOf("old"), 100))
+        assertEquals(500, state.knownIds.size); assertEquals(100L, state.newestDate)
     }
 }

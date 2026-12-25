@@ -28,14 +28,14 @@ class MailSyncJob : JobService() {
             try {
                 val storage = MailStorage(this)
                 if (storage.notifications) {
-                    for (account in storage.accounts()) {
+                    for (account in storage.accounts().filter { it.hasWebSession }) {
                         if (current != generation.get()) break
                         try {
-                            val (state, messages) = MailRepository(account).newMail(storage.state(account.id))
+                            val (state, messages) = MailRepository.create(this, account).newMail(storage.state(account.id))
                             if (current != generation.get() || !storage.notifications || storage.accounts().none { it.id == account.id }) break
                             for (message in messages) notifyMessage(this, account, message)
                             storage.setState(account.id, state)
-                        } catch (_: javax.mail.MessagingException) { retry = true }
+                        } catch (_: WebSessionRequiredException) { /* A fresh interactive login is required. */ }
                         catch (_: java.io.IOException) { retry = true }
                     }
                 }
@@ -54,7 +54,7 @@ class MailSyncJob : JobService() {
         fun schedule(context: Context) {
             val scheduler = context.getSystemService(JobScheduler::class.java)
             val storage = MailStorage(context)
-            if (!storage.notifications || storage.accounts().isEmpty()) { scheduler.cancel(JOB_ID); return }
+            if (!storage.notifications || storage.accounts().none { it.hasWebSession }) { scheduler.cancel(JOB_ID); return }
             val job = JobInfo.Builder(JOB_ID, ComponentName(context, MailSyncJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true)
                 .setPeriodic(15 * 60 * 1000L).setBackoffCriteria(60_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL).build()
@@ -67,9 +67,9 @@ class MailSyncJob : JobService() {
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Новые письма", NotificationManager.IMPORTANCE_DEFAULT))
             val intent = Intent(context, MainActivity::class.java).apply {
                 data = Uri.Builder().scheme("yamail").authority("message").appendPath(account.id)
-                    .appendPath(message.ref.validity.toString()).appendPath(message.ref.uid.toString()).build()
+                    .appendPath(message.ref.folder).appendPath(message.ref.mid).build()
                 putExtra("account", account.id); putExtra("folder", message.ref.folder)
-                putExtra("validity", message.ref.validity); putExtra("uid", message.ref.uid)
+                putExtra("mid", message.ref.mid)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             val pending = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -77,7 +77,7 @@ class MailSyncJob : JobService() {
                 .setContentTitle(message.from).setContentText(message.subject).setSubText(account.email)
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(pending).setAutoCancel(true)
                 .setGroup(account.id).build()
-            manager.notify(account.id + ":" + message.ref.folder + ":" + message.ref.validity, message.ref.uid.hashCode(), notification)
+            manager.notify(account.id + ":" + message.ref.folder, message.ref.mid.hashCode(), notification)
         }
     }
 }

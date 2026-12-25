@@ -3,11 +3,13 @@ plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
 def signing = new Properties()
 def signingFile = rootProject.file('.local/signing.properties')
 if (signingFile.exists()) signingFile.withInputStream { signing.load(it) }
-def localConfig = new Properties()
-def localFile = rootProject.file('local.properties')
-if (localFile.exists()) localFile.withInputStream { localConfig.load(it) }
-def oauthClientId = localConfig.getProperty('yandex.clientId', '')
-if (oauthClientId && !(oauthClientId ==~ /[a-zA-Z0-9]+/)) throw new GradleException('Invalid yandex.clientId')
+def privateProfile = rootProject.file('.local/web/mail-profile.json')
+def generatedProfile = layout.buildDirectory.dir('generated/mailProfile')
+def prepareWebProfile = tasks.register('prepareWebProfile', Copy) {
+    from(privateProfile)
+    into(generatedProfile)
+    rename { 'mail-profile.json' }
+}
 android {
     namespace 'tech.stpnk.yamail'
     compileSdk 35
@@ -17,9 +19,9 @@ android {
         targetSdk 35
         versionCode 1
         versionName '0.1.0'
-        buildConfigField 'String', 'YANDEX_CLIENT_ID', '"' + oauthClientId + '"'
     }
     buildFeatures { buildConfig true }
+    sourceSets { main { assets.srcDir generatedProfile } }
     testOptions {
         unitTests.includeAndroidResources = true
         unitTests.all { systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2' }
@@ -49,8 +51,12 @@ android {
 dependencies {
     implementation 'androidx.activity:activity-ktx:1.9.3'
     implementation 'com.sun.mail:android-mail:1.6.7'
-    implementation 'com.sun.mail:android-activation:1.6.7'
+    implementation 'androidx.webkit:webkit:1.12.1'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
     testImplementation 'org.robolectric:robolectric:4.14.1'
+}
+tasks.named('preBuild').configure {
+    dependsOn prepareWebProfile
+    doFirst { if (!privateProfile.exists()) throw new GradleException('Missing local web request profile: .local/web/mail-profile.json') }
 }

@@ -29,9 +29,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
-import javax.mail.AuthenticationFailedException
-import javax.mail.Flags
-import javax.mail.MessagingException
 
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
@@ -44,18 +41,23 @@ class MainActivity : ComponentActivity() {
     private var folder = "INBOX"
     private var query = ""
     private var filter = ""
-    private var page = MailPage(0, emptyList(), false)
+    private var page = MailPage(emptyList(), false)
     private var generation = 0
     private var screen = "login"
     private var demo = false
     private var editor: (() -> ComposeDraft)? = null
     private var editorAccount: String? = null
-    private var pendingOAuthAccount: MailAccount? = null
     private var connecting = false
     private var sending = false
     private var web: WebView? = null
     private var attachmentBytes: ByteArray? = null
     private var openingNotification = false
+    private val webLogin = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val json = result.data?.getStringExtra("account")
+            if (json != null) connectAccount(MailAccount.fromJson(org.json.JSONObject(json)))
+        }
+    }
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         storage.notifications = granted; MailSyncJob.schedule(this); settings()
     }
@@ -81,13 +83,9 @@ class MainActivity : ComponentActivity() {
             val accounts = storage.accounts()
             account = accounts.find { it.id == storage.activeId } ?: accounts.firstOrNull()
             folder = state?.getString("folder") ?: "INBOX"
-            val attempt = storage.oauthAttempt()
-            if (attempt != null && attempt.isCurrent(BuildConfig.YANDEX_CLIENT_ID)) oauthCode(attempt)
-            else {
-                if (attempt != null) storage.clearOAuthAttempt()
-                if (account == null) login() else if (state?.getString("screen") == "compose") compose(storage.draft(account!!.id)) else inbox()
-            }
-            if (account != null && intent.hasExtra("uid")) openNotification(intent)
+            if (account?.hasWebSession != true) login()
+            else if (state?.getString("screen") == "compose") compose(storage.draft(account!!.id)) else inbox()
+            if (account?.hasWebSession == true && intent.hasExtra("mid")) openNotification(intent)
         } catch (_: java.security.GeneralSecurityException) {
             login("Android не смог открыть защищённое хранилище. Данные не удалены.")
         }
@@ -161,9 +159,10 @@ class MainActivity : ComponentActivity() {
     }
     private fun notice(text: String) { AlertDialog.Builder(this).setMessage(text).setPositiveButton("Понятно", null).show() }
     private fun fail(error: Exception): String = when (error) {
-        is AuthenticationFailedException -> "Не удалось войти. Проверьте адрес, пароль приложения и доступ IMAP в настройках Яндекс Почты."
+        is WebSessionRequiredException -> "Сессия истекла. Откройте Аккаунты и войдите в Яндекс снова."
+        is WebMailException -> error.message ?: "Веб-почта отклонила запрос"
         is javax.net.ssl.SSLException -> "Не удалось проверить защищённое соединение с сервером. Проверьте дату и сеть на телефоне."
-        is IOException, is MessagingException -> "Не удалось выполнить запрос к почте. Проверьте соединение и повторите."
+        is IOException -> "Не удалось выполнить запрос к почте. Проверьте соединение и повторите."
         is IllegalStateException, is IllegalArgumentException -> error.message ?: "Действие недоступно"
         else -> "Не удалось выполнить действие. Данные не удалены."
     }
@@ -184,80 +183,12 @@ class MainActivity : ComponentActivity() {
         val content = vertical().apply { setPadding(dp(12), dp(24), dp(12), dp(24)) }
         content.addView(label("Я.Почта Lite", 28f, bold = true))
         content.addView(label("Ваша почта. Без рекламы и лишних сервисов.", color = secondary))
-        val email = field("Адрес Яндекс Почты").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS }
-        content.addView(email)
-        content.addView(button("Войти через Яндекс ID") {
-            if (BuildConfig.YANDEX_CLIENT_ID.isBlank()) notice("Для этой сборки ещё не подключена собственная регистрация Яндекс ID. До её настройки можно использовать пароль приложения.")
-            else if (!connecting) {
-                val address = email.text.toString().trim()
-                if (!android.util.Patterns.EMAIL_ADDRESS.matcher(address).matches()) notice("Укажите полный адрес Яндекс Почты перед входом")
-                else startOAuth(address)
-            }
-        })
-        content.addView(label("Или подключите ящик отдельным паролем приложения.", color = secondary))
+        content.addView(button("Войти в Яндекс Почту") { webLogin.launch(Intent(this, WebLoginActivity::class.java)) })
+        content.addView(label("Выберите аккаунт на странице Яндекса. Приложение сохранит почтовую сессию на этом телефоне.", 14f, secondary))
         if (message.isNotBlank()) content.addView(label(message, color = Color.rgb(255, 170, 140)))
-        val password = field("Пароль приложения").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
-        content.addView(password)
-        content.addView(label("Используйте отдельный пароль для почтовой программы, а не основной пароль аккаунта. Он хранится зашифрованным только на телефоне.", 14f, secondary))
-        val connect = button("Подключить почту") {
-            val address = email.text.toString().trim()
-            if (!android.util.Patterns.EMAIL_ADDRESS.matcher(address).matches() || password.text.isBlank()) { notice("Укажите полный адрес и пароль приложения"); return@button }
-            connectAccount(MailAccount(UUID.randomUUID().toString(), address, password.text.toString().replace(" ", "")))
-        }
-        content.addView(connect)
         status = label("", color = secondary); content.addView(status)
-        content.addView(button("Создать пароль приложения") { external("https://id.yandex.ru/security/app-passwords") })
-        content.addView(button("Настройки IMAP в Яндекс Почте") { external("https://mail.yandex.ru/?settings=client") })
         content.addView(button("Посмотреть интерфейс без входа") { demo = true; folder = "INBOX"; inbox() })
-        if (account != null) content.addView(button("Вернуться к аккаунту") { inbox() })
-        fillScroll(content)
-    }
-
-    private fun startOAuth(email: String) {
-        val attempt = YandexOAuth.begin(BuildConfig.YANDEX_CLIENT_ID, email)
-        try { storage.saveOAuthAttempt(attempt) }
-        catch (_: java.security.GeneralSecurityException) { notice("Android не смог сохранить защищённое состояние входа. Попробуйте ещё раз."); return }
-        pendingOAuthAccount = null
-        oauthCode(attempt)
-        external(YandexOAuth.authorizationUrl(attempt))
-    }
-
-    private fun oauthCode(attempt: OAuthAttempt) {
-        base("oauth")
-        toolbar("Вход через Яндекс", true)
-        val content = vertical()
-        content.addView(label(attempt.email, 19f, bold = true))
-        content.addView(label("1. В браузере выберите этот же аккаунт и разрешите доступ к почте.\n\n2. Скопируйте одноразовый код со страницы Яндекса.\n\n3. Вернитесь сюда и вставьте код.", color = secondary))
-        val input = field("Код подтверждения").apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        }
-        content.addView(input)
-        status = label("Код действует 10 минут. Отправлять его в чат не нужно.", 13f, secondary)
-        content.addView(status)
-        content.addView(button("Подключить почту") {
-            if (connecting) return@button
-            pendingOAuthAccount?.let { connectAccount(it); return@button }
-            if (!attempt.isCurrent(BuildConfig.YANDEX_CLIENT_ID)) { notice("Время входа истекло. Нажмите «Начать заново»."); return@button }
-            val enteredCode = input.text.toString()
-            try { YandexOAuth.code(enteredCode, attempt) }
-            catch (_: Exception) { notice("Вставьте одноразовый код с открытой страницы Яндекса."); return@button }
-            connecting = true; status.text = "Подтверждение кода…"
-            task({ YandexOAuth.exchange(attempt, enteredCode).also { storage.clearOAuthAttempt() } }, { candidate ->
-                connecting = false; pendingOAuthAccount = candidate
-                input.text.clear(); input.visibility = View.GONE
-                status.text = "Разрешение получено. Подключение почты…"
-                connectAccount(candidate)
-            }, { error -> connecting = false; status.text = fail(error) })
-        })
-        content.addView(button("Открыть страницу Яндекса") {
-            if (!connecting) {
-                if (attempt.isCurrent(BuildConfig.YANDEX_CLIENT_ID)) external(YandexOAuth.authorizationUrl(attempt))
-                else notice("Время входа истекло. Нажмите «Начать заново».")
-            }
-        })
-        content.addView(button("Начать заново") { if (!connecting) startOAuth(attempt.email) })
-        content.addView(button("Отмена") { if (!connecting) { storage.clearOAuthAttempt(); pendingOAuthAccount = null; login() } })
+        if (account?.hasWebSession == true) content.addView(button("Вернуться к аккаунту") { inbox() })
         fillScroll(content)
     }
 
@@ -267,14 +198,14 @@ class MainActivity : ComponentActivity() {
         task({
             val saved = storage.accounts().find { it.email.equals(candidate.email, true) }
             val connected = candidate.copy(id = saved?.id ?: candidate.id)
-            val repository = MailRepository(connected)
+            val repository = MailRepository.create(this, connected)
             val items = repository.folders()
             val baseline = repository.syncState()
             storage.saveAccount(connected); storage.setState(connected.id, baseline)
-            storage.clearOAuthAttempt()
             connected to items
         }, { (connected, items) ->
-            connecting = false; pendingOAuthAccount = null
+            connecting = false
+            MailSyncJob.schedule(this)
             account = connected; folders = items; folder = "INBOX"; demo = false; inbox()
         }, { error -> connecting = false; status.text = fail(error) })
     }
@@ -288,9 +219,9 @@ class MainActivity : ComponentActivity() {
         if (query.isNotBlank()) column.addView(button("Поиск: $query  ×") { query = ""; inbox() })
         if (demo) {
             val now = System.currentTimeMillis()
-            page = MailPage(1, listOf(
-                MailSummary(MailRef("INBOX", 1, 2), "Алексей Иванов", "Встреча и материалы", now, true, true, true),
-                MailSummary(MailRef("INBOX", 1, 1), "Команда проекта", "Итоги недели", now - 86_400_000, false, false, false)), false)
+            page = MailPage(listOf(
+                MailSummary(MailRef("INBOX", "demo-2"), "Алексей Иванов", "Встреча и материалы", now, true, true, true),
+                MailSummary(MailRef("INBOX", "demo-1"), "Команда проекта", "Итоги недели", now - 86_400_000, false, false, false)), false)
             renderMessages(); return
         }
         val selected = account ?: run { login(); return }
@@ -299,13 +230,14 @@ class MainActivity : ComponentActivity() {
             if (column.childCount < 3) column.addView(label("Загрузка писем…", color = secondary))
             val target = folder; val search = query; val currentFilter = filter
             task({
-                val repository = MailRepository(selected)
+                val repository = MailRepository.create(this, selected)
                 val items = repository.folders()
                 val result = repository.messages(target, query = search, unread = currentFilter == "unread", important = currentFilter == "important")
                 if (search.isBlank() && currentFilter.isBlank()) storage.cache(selected.id, target, result)
                 items to result
             }, { (items, result) -> folders = items; page = result; inbox(false) }, { error ->
                 status.text = fail(error)
+                if (error is WebSessionRequiredException) column.addView(button("Повторить вход") { login() })
                 if (column.childCount < 4) column.addView(button("Повторить") { inbox() })
             })
         } else renderMessages()
@@ -331,6 +263,8 @@ class MainActivity : ComponentActivity() {
             heading.addView(label(SimpleDateFormat("d MMM", Locale("ru")).format(Date(message.date)), 12f, secondary).apply { setPadding(0, 0, 0, 0) })
             text.addView(heading)
             text.addView(label(message.subject, 16f, bold = message.unread).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(dp(16), 0, 0, dp(6)) })
+            if (message.snippet.isNotBlank()) text.addView(label(message.snippet, 14f, secondary).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(dp(16), 0, 0, dp(4)) })
+            if (message.count > 1) text.addView(label("Писем в цепочке: ${message.count}", 12f, secondary))
             if (message.attachment) text.addView(label("⌕ Вложение", 13f, secondary).apply { setPadding(dp(16), 0, 0, 0) })
             line.addView(text, LinearLayout.LayoutParams(0, -2, 1f))
             line.setOnClickListener { openMessage(message.ref) }
@@ -339,11 +273,10 @@ class MainActivity : ComponentActivity() {
         }
         if (page.messages.isEmpty()) list.addView(label("Здесь пока нет писем", 20f, secondary))
         if (page.hasMore && !demo) list.addView(button("Загрузить ещё") {
-            val selected = account!!; val count = page.messages.size
+            val selected = account!!; val count = page.nextOffset
             status.text = "Загрузка…"
-            val validity = page.validity
-            task({ MailRepository(selected).messages(folder, count, query, filter == "unread", filter == "important").also { MailRules.checkValidity(validity, it.validity) } }, { next ->
-                page = next.copy(messages = (page.messages + next.messages).distinctBy { it.ref.uid }); inbox(false)
+            task({ MailRepository.create(this, selected).messages(folder, count, query, filter == "unread", filter == "important") }, { next ->
+                page = next.copy(messages = (page.messages + next.messages).distinctBy { it.ref.mid }); inbox(false)
             })
         })
         if (!demo) list.addView(button("Обновить") { inbox() })
@@ -384,8 +317,8 @@ class MainActivity : ComponentActivity() {
         val accounts = storage.accounts()
         val names = accounts.map { it.email }.toTypedArray() + "Добавить аккаунт"
         AlertDialog.Builder(this).setTitle("Аккаунты").setItems(names) { _, position ->
-            if (position == accounts.size) login() else {
-                account = accounts[position]; storage.activeId = account!!.id; folder = "INBOX"; query = ""; filter = ""; folders = emptyList(); page = MailPage(0, emptyList(), false); inbox()
+            if (position == accounts.size) login() else if (!accounts[position].hasWebSession) login("Для этого аккаунта нужно войти через веб-почту") else {
+                account = accounts[position]; storage.activeId = account!!.id; folder = "INBOX"; query = ""; filter = ""; folders = emptyList(); page = MailPage(emptyList(), false); inbox()
             }
         }.setNegativeButton("Закрыть", null).show()
     }
@@ -400,11 +333,11 @@ class MainActivity : ComponentActivity() {
         }
         val selected = account!!
         base("loading"); toolbar("Письмо", true); column.addView(label("Загрузка письма…", color = secondary))
-        task({ MailRepository(selected).body(ref) }, { body ->
+        task({ MailRepository.create(this, selected).body(ref) }, { body ->
             reader(body)
             if (body.summary.unread) {
-                task({ MailRepository(selected).flag(ref, Flags.Flag.SEEN, true) }, {
-                    getSystemService(NotificationManager::class.java).cancel(selected.id + ":" + ref.folder + ":" + ref.validity, ref.uid.hashCode())
+                task({ MailRepository.create(this, selected).flag(ref, MailFlag.READ, true) }, {
+                    getSystemService(NotificationManager::class.java).cancel(selected.id + ":" + ref.folder, ref.mid.hashCode())
                 }, { notice("Письмо открыто, но отметку прочитанности не удалось сохранить. Обновите список позднее.") })
             }
         }, { error -> inbox(false); notice(fail(error)) })
@@ -447,7 +380,7 @@ class MainActivity : ComponentActivity() {
         if (demo) { compose(ComposeDraft(subject = "Re: ${body.summary.subject}")); return }
         val selected = account!!
         task({
-            val raw = MailRepository(selected).replyAddresses(body.summary.ref, all)
+            val raw = MailRepository.create(this, selected).replyAddresses(body.summary.ref, all)
             ComposeDraft(to = raw.first, cc = raw.second, subject = if (body.summary.subject.startsWith("Re:", true)) body.summary.subject else "Re: ${body.summary.subject}",
                 body = "\n\n${body.text.lines().joinToString("\n") { "> $it" }}", replyId = body.messageId)
         }, { compose(it) })
@@ -459,12 +392,12 @@ class MainActivity : ComponentActivity() {
             if (summary.unread) "Пометить прочитанным" else "Пометить непрочитанным",
             if (summary.important) "Убрать из важных" else "Отметить важным", "Переместить в папку")) { _, position ->
             when (position) {
-                0 -> task({ MailRepository(selected).flag(summary.ref, Flags.Flag.SEEN, summary.unread) }, { inbox() })
-                1 -> task({ MailRepository(selected).flag(summary.ref, Flags.Flag.FLAGGED, !summary.important) }, { inbox() })
+                0 -> task({ MailRepository.create(this, selected).flag(summary.ref, MailFlag.READ, summary.unread) }, { inbox() })
+                1 -> task({ MailRepository.create(this, selected).flag(summary.ref, MailFlag.IMPORTANT, !summary.important) }, { inbox() })
                 2 -> {
                     val targets = folders.filterNot { it.name == summary.ref.folder }
                     AlertDialog.Builder(this).setTitle("Переместить в папку").setItems(targets.map { it.label }.toTypedArray()) { _, index ->
-                        task({ MailRepository(selected).move(summary.ref, targets[index].name) }, { inbox() })
+                        task({ MailRepository.create(this, selected).move(summary.ref, targets[index].name) }, { inbox() })
                     }.setNegativeButton("Отмена", null).show()
                 }
             }
@@ -504,9 +437,9 @@ class MainActivity : ComponentActivity() {
                 .setNegativeButton("Отмена", null).setPositiveButton("Отправить") { _, _ ->
                     sending = true; uncertain = true; saveEditor()
                     status.text = "Отправка… Не закрывайте экран."
-                    task({ MailRepository(selected).send(current, signature.text.toString()) }, {
+                    task({ MailRepository.create(this, selected).send(current, signature.text.toString()) }, {
                         sending = false; editor = null; editorAccount = null
-                        storage.clearDraft(selected.id); Toast.makeText(this, "Письмо принято SMTP-сервером", Toast.LENGTH_LONG).show(); inbox()
+                        storage.clearDraft(selected.id); Toast.makeText(this, "Письмо принято веб-почтой", Toast.LENGTH_LONG).show(); inbox()
                     }, { error -> sending = false; status.text = "Результат не подтверждён. Проверьте Отправленные перед повторной отправкой."; notice(fail(error)) })
                 }.show()
         }))
@@ -547,8 +480,8 @@ class MainActivity : ComponentActivity() {
                     val selected = account!!; storage.removeAccount(selected.id)
                     getSystemService(NotificationManager::class.java).activeNotifications.filter { it.tag?.startsWith(selected.id) == true }
                         .forEach { getSystemService(NotificationManager::class.java).cancel(it.tag, it.id) }
-                    account = storage.accounts().firstOrNull(); folders = emptyList(); page = MailPage(0, emptyList(), false)
-                    MailSyncJob.schedule(this); if (account == null) login() else { folder = "INBOX"; inbox() }
+                    account = storage.accounts().firstOrNull(); folders = emptyList(); page = MailPage(emptyList(), false)
+                    MailSyncJob.schedule(this); if (account?.hasWebSession != true) login() else { folder = "INBOX"; inbox() }
                 }.setNegativeButton("Отмена", null).show()
         })
         fillScroll(content)
@@ -556,7 +489,7 @@ class MainActivity : ComponentActivity() {
     private fun download(ref: MailRef, attachment: MailAttachment) {
         if (demo) return
         val selected = account!!
-        task({ MailRepository(selected).attachment(ref, attachment.index) }, { bytes ->
+        task({ MailRepository.create(this, selected).attachment(ref, attachment.index) }, { bytes ->
             attachmentBytes = bytes
             saveAttachment.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = attachment.type.substringBefore(';').ifBlank { "application/octet-stream" }
@@ -569,22 +502,21 @@ class MainActivity : ComponentActivity() {
         catch (_: android.content.ActivityNotFoundException) { notice("На устройстве нет приложения для открытия этой ссылки") }
     }
     private fun openNotification(intent: Intent) {
-        if (!intent.hasExtra("uid") || openingNotification) return
+        if (!intent.hasExtra("mid") || openingNotification) return
         val selected = storage.accounts().find { it.id == intent.getStringExtra("account") } ?: return
         openingNotification = true
         account = selected; demo = false; storage.activeId = selected.id
         folder = intent.getStringExtra("folder") ?: "INBOX"
-        val ref = MailRef(folder, intent.getLongExtra("validity", 0), intent.getLongExtra("uid", 0))
-        intent.removeExtra("uid"); openMessage(ref); openingNotification = false
+        val ref = MailRef(folder, intent.getStringExtra("mid") ?: return)
+        intent.removeExtra("mid"); openMessage(ref); openingNotification = false
     }
     private fun goBack() {
         if (connecting) { notice("Идёт подключение аккаунта. Дождитесь результата."); return }
         if (sending) { notice("Идёт отправка. Дождитесь результата."); return }
         if (frame.childCount > 1) { frame.removeViewAt(frame.childCount - 1); return }
-        if (screen == "oauth") { storage.clearOAuthAttempt(); pendingOAuthAccount = null; login(); return }
         if (screen == "compose") { saveEditor(); inbox(); return }
         if (screen in listOf("reader", "settings", "loading")) { inbox(); return }
-        if (screen == "login" && account != null) { inbox(); return }
+        if (screen == "login" && account?.hasWebSession == true) { inbox(); return }
         moveTaskToBack(true)
     }
 }

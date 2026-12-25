@@ -1,0 +1,111 @@
+package tech.stpnk.yamail
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class WebMailRepositoryTest {
+    private val account = MailAccount("id", "person@example.invalid", "cookie=value", "1", "key", "in", "important")
+    private val profile = WebProfile(JSONObject().put("modelsPath", "/models").put("composeModelsPath", "/compose")
+        .put("sendPath", "/send").put("service", "WEB").put("version", "1").put("composeService", "COMPOSE").put("importantSymbol", "important")
+        .put("composeVersion", "1").put("models", JSONObject().apply {
+            listOf("messages", "identity", "folders", "labels", "accounts", "change", "label", "unlabel", "initCompose").forEach { put(it, it) }
+        }).put("actions", JSONObject().put("read", "read").put("unread", "unread").put("move", "move")))
+    private class Transport : MailTransport {
+        override val cookies = "cookie=value"
+        var uid = "1"
+        var data: Any = JSONObject().put("messages", JSONArray()).put("details", JSONObject())
+        var lastRequest = JSONObject()
+        var fields = emptyMap<String, String>()
+        var calls = 0
+        var validatedUid = ""
+        var status = "ok"
+        var payloads = emptyMap<String, Any>()
+        override fun post(path: String, json: JSONObject): JSONObject {
+            lastRequest = json; calls++
+            return JSONObject().put("uid", uid).put("models", JSONArray().apply {
+                json.getJSONArray("models").objects().forEach {
+                    val name = it.getString("name")
+                    put(JSONObject().put("name", name).put("status", status).put("data", payloads[name] ?: data))
+                }
+            })
+        }
+        override fun form(path: String, fields: Map<String, String>): JSONObject {
+            calls++; this.fields = fields
+            return JSONObject().put("status", "ok").put("storedmid", "sent-id")
+        }
+        override fun download(path: String) = byteArrayOf()
+        override fun validated(uid: String) { validatedUid = uid }
+    }
+    @Test fun bootstrapUsesVerifiedServerIdentityAndFreshKey() {
+        val transport = Transport().apply {
+            payloads = mapOf(
+                "identity" to JSONObject().put("uid", "1").put("ckey", "fresh-key").put("email", JSONArray().put(JSONObject().put("login", "person").put("domain", "example.invalid"))),
+                "folders" to JSONObject().put("folders", JSONArray().put(JSONObject().put("fid", "in").put("symbol", "inbox"))),
+                "labels" to JSONObject().put("labels", JSONArray().put(JSONObject().put("lid", "fresh-label").put("symbolicName", "important"))),
+                "accounts" to JSONArray().put(JSONObject().put("uid", "1").put("default_email", "person@example.invalid"))
+            )
+        }
+        val result = MailRepository(account.copy(ckey = ""), profile, transport).bootstrap()
+        assertEquals("fresh-key", result.account.ckey)
+        assertEquals("fresh-label", result.account.importantLabel)
+        assertEquals("person@example.invalid", result.account.email)
+        assertFalse(transport.lastRequest.has("_ckey"))
+        assertTrue(result.account.hasWebSession)
+    }
+    @Test fun failedModelIsNotTreatedAsSuccessfulMutation() {
+        val transport = Transport().apply { status = "error" }
+        try { MailRepository(account, profile, transport).flag(MailRef("in", "id"), MailFlag.READ, true); fail() }
+        catch (_: WebMailException) { }
+        assertEquals(1, transport.calls)
+        assertEquals("", transport.validatedUid)
+    }
+    @Test fun nestedMutationErrorIsNotIgnored() {
+        val transport = Transport().apply { data = JSONObject().put("error", "denied") }
+        try { MailRepository(account, profile, transport).flag(MailRef("in", "id"), MailFlag.IMPORTANT, true); fail() }
+        catch (_: WebMailException) { }
+        assertEquals(1, transport.calls)
+    }
+    @Test fun accountMismatchFailsBeforeDisplayingDataOrSavingCookies() {
+        val transport = Transport().apply { uid = "2" }
+        try { MailRepository(account, profile, transport).messages("INBOX"); fail() } catch (_: WebSessionRequiredException) { }
+        assertEquals("", transport.validatedUid)
+    }
+    @Test fun searchUsesServerFolderAndFreshSessionMetadata() {
+        val transport = Transport()
+        MailRepository(account, profile, transport).messages("INBOX", 30, "query", true)
+        val request = transport.lastRequest
+        assertEquals("key", request.getString("_ckey")); assertEquals("1", request.getString("_uid"))
+        val params = request.getJSONArray("models").getJSONObject(0).getJSONObject("params")
+        assertEquals("in", params.getString("search_fid")); assertEquals(30, params.getInt("first"))
+        assertEquals("query", params.getString("request")); assertEquals("1", transport.validatedUid)
+    }
+    @Test fun sendUsesFreshComposeIdAndDoesNotSaveInsteadOfSend() {
+        val transport = Transport().apply { data = JSONObject().put("messageId", "fresh-message-id") }
+        MailRepository(account, profile, transport).send(ComposeDraft(to = "recipient@example.invalid", body = "<private>"), "signature")
+        assertEquals("fresh-message-id", transport.fields["message_id"]); assertEquals("", transport.fields["nosend"])
+        assertEquals("person@example.invalid", transport.fields["from_mailbox"])
+        assertTrue(transport.fields.getValue("send").contains("&lt;private&gt;")); assertEquals(2, transport.calls)
+    }
+    @Test fun summaryKeepsStringIdsSnippetsAndUnreadState() {
+        val message = JSONObject().put("mid", "thread-id").put("last_mid", "message-id").put("fid", "in")
+            .put("new", 1).put("subject", "Subject").put("firstline", "Snippet").put("count", 3)
+            .put("date", JSONObject().put("timestamp", 100)).put("lid", JSONArray().put("important"))
+            .put("field", JSONArray().put(JSONObject().put("type", "from").put("email", "sender@example.invalid").put("name", "Sender")))
+        val page = WebMailData.page(JSONObject().put("messages", JSONArray().put(message))
+            .put("details", JSONObject().put("has-more-pages", true)), "important", 30)
+        assertEquals(31, page.nextOffset); assertTrue(page.hasMore)
+        val item = page.messages.single()
+        assertEquals("message-id", item.ref.mid); assertEquals("Snippet", item.snippet); assertEquals(3, item.count)
+        assertEquals(100000L, item.date); assertTrue(item.unread && item.important)
+    }
+    @Test fun bodyKeepsHtmlSeparateFromTextAndAttachmentPartIds() {
+        val message = JSONObject().put("mid", "id").put("fid", "in")
+        val body = JSONObject().put("body", JSONArray().put(JSONObject().put("subtype", "html").put("content", "<p>Hello</p>")))
+            .put("attachment", JSONArray().put(JSONObject().put("hid", "1.2").put("filename", "file.pdf").put("type", "application").put("subtype", "pdf").put("size", 20)))
+        val result = WebMailData.body(message, body, "")
+        assertEquals("<p>Hello</p>", result.html); assertEquals("", result.text)
+        assertEquals("1.2", result.attachments.single().partId); assertEquals("application/pdf", result.attachments.single().type)
+    }
+}
