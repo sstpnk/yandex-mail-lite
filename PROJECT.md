@@ -1,0 +1,50 @@
+# Yandex Mail Lite
+
+An independent, lightweight Android client for Yandex Mail.
+
+## Requirements
+
+- Application ID / package: `tech.stpnk.yamail`.
+- Read and manage Yandex Mail and compose and send messages.
+- Notify the user when new mail arrives, including while the app is in the background.
+- Keep application size, memory use, network traffic, and battery use low.
+- Exclude advertising and telemetry.
+- Follow the mobile web mail reference for the inbox, drawer, and composer.
+- Keep mail and account management; omit the other-services bottom navigation,
+  Other services, Jobs, original-app promotion, and the full-version link.
+- Keep `versionName` and `versionCode` unchanged until the user explicitly
+  requests a version change.
+
+## Implementation plan
+
+See [PLAN.md](PLAN.md) for the agreed scope, implementation stages, dependencies,
+and acceptance criteria. The plan includes early validation of authentication
+and background delivery before the main UI implementation.
+
+## Current state
+
+The repository is connected to `https://github.com/sstpnk/yandex-mail-lite.git`.
+Android implementation started on 25 December 2026. The first release uses
+native Kotlin screens and standard IMAP/SMTP with an optional Yandex LoginSDK
+integration. Authentication and real-device delivery remain validation gates.
+
+See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for implemented
+features, verification, and remaining work; [docs/AUTH_SETUP.md](docs/AUTH_SETUP.md)
+describes the app's own OAuth registration and local configuration.
+
+The six UI references are stored locally in `.local/design-reference/`, excluded
+from Git together with the protocol research.
+
+## Local research
+
+The supplied HAR, its complete request and method catalog, response schemas,
+chronology, and observed call sequences are stored in `.local/har/`.
+Start with `.local/har/REPORT.md` and `.local/har/SEQUENCES.md`.
+This directory and HAR files are excluded from Git. Do not copy captured mail,
+session credentials, or protocol research into tracked files, commits, issues,
+or releases. The original capture must not be used to replay live mutations.
+
+The capture records one browser session. It does not establish a complete API
+contract or verify Android authentication, background delivery, or new-mail
+notifications. Choose and validate the client integration and notification
+transport before implementing them.
