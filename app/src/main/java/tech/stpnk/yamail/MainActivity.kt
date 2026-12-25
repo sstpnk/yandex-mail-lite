@@ -30,7 +30,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 
-class MainActivity : ComponentActivity() {
+open class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var storage: MailStorage
     private lateinit var frame: FrameLayout
@@ -47,16 +47,21 @@ class MainActivity : ComponentActivity() {
     private var demo = false
     private var editor: (() -> ComposeDraft)? = null
     private var editorAccount: String? = null
-    private var connecting = false
     private var sending = false
     private var web: WebView? = null
     private var attachmentBytes: ByteArray? = null
     private var openingNotification = false
     private val webLogin = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
-            val json = result.data?.getStringExtra("account")
-            if (json != null) connectAccount(MailAccount.fromJson(org.json.JSONObject(json)))
-        }
+            val id = result.data?.getStringExtra("accountId")
+            try {
+                val connected = id?.let { wanted -> availableAccounts().find { it.id == wanted } }
+                if (connected?.hasWebSession == true) openAccount(connected)
+                else login("Яндекс подтвердил вход, но сохранённый аккаунт не найден. Повторите подключение.")
+            } catch (_: java.security.GeneralSecurityException) {
+                login("Android не смог открыть сохранённую сессию. Повторите подключение.")
+            }
+        } else login("Вход не завершён: окно Яндекса закрылось до сохранения аккаунта. Повторите подключение.")
     }
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         storage.notifications = granted; MailSyncJob.schedule(this); settings()
@@ -80,7 +85,7 @@ class MainActivity : ComponentActivity() {
             override fun handleOnBackPressed() { goBack() }
         })
         try {
-            val accounts = storage.accounts()
+            val accounts = availableAccounts()
             account = accounts.find { it.id == storage.activeId } ?: accounts.firstOrNull()
             folder = state?.getString("folder") ?: "INBOX"
             if (account?.hasWebSession != true) login()
@@ -92,6 +97,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openNotification(intent) }
+    override fun onResume() {
+        super.onResume()
+        if (screen != "login") return
+        try {
+            val saved = availableAccounts().filter { it.hasWebSession }
+            val connected = saved.find { it.id == storage.activeId } ?: saved.firstOrNull()
+            if (connected != null) openAccount(connected)
+        } catch (_: java.security.GeneralSecurityException) {
+            status.setText(R.string.saved_session_unavailable)
+        }
+    }
     override fun onSaveInstanceState(outState: Bundle) {
         saveEditor(); outState.putString("screen", screen); outState.putString("folder", folder)
         super.onSaveInstanceState(outState)
@@ -179,6 +195,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun login(message: String = "") {
+        demo = false
         base("login")
         val content = vertical().apply { setPadding(dp(12), dp(24), dp(12), dp(24)) }
         content.addView(label("Я.Почта Lite", 28f, bold = true))
@@ -192,22 +209,15 @@ class MainActivity : ComponentActivity() {
         fillScroll(content)
     }
 
-    private fun connectAccount(candidate: MailAccount) {
-        if (connecting) return
-        connecting = true; status.text = "Подключение…"
-        task({
-            val saved = storage.accounts().find { it.email.equals(candidate.email, true) }
-            val connected = candidate.copy(id = saved?.id ?: candidate.id)
-            val repository = MailRepository.create(this, connected)
-            val items = repository.folders()
-            val baseline = repository.syncState()
-            storage.saveAccount(connected); storage.setState(connected.id, baseline)
-            connected to items
-        }, { (connected, items) ->
-            connecting = false
-            MailSyncJob.schedule(this)
-            account = connected; folders = items; folder = "INBOX"; demo = false; inbox()
-        }, { error -> connecting = false; status.text = fail(error) })
+    protected open fun availableAccounts(): List<MailAccount> = storage.accounts()
+    protected open fun repository(selected: MailAccount): MailRepository = MailRepository.create(this, selected)
+
+    private fun openAccount(connected: MailAccount) {
+        account = connected; folders = emptyList(); page = MailPage(emptyList(), false)
+        folder = "INBOX"; query = ""; filter = ""; demo = false
+        inbox()
+        try { MailSyncJob.schedule(this) }
+        catch (_: IllegalStateException) { notice("Аккаунт подключён. Не удалось запланировать фоновую проверку почты; включите её в настройках позднее.") }
     }
 
     private fun inbox(load: Boolean = true) {
@@ -230,12 +240,16 @@ class MainActivity : ComponentActivity() {
             if (column.childCount < 3) column.addView(label("Загрузка писем…", color = secondary))
             val target = folder; val search = query; val currentFilter = filter
             task({
-                val repository = MailRepository.create(this, selected)
+                val repository = repository(selected)
                 val items = repository.folders()
                 val result = repository.messages(target, query = search, unread = currentFilter == "unread", important = currentFilter == "important")
-                if (search.isBlank() && currentFilter.isBlank()) storage.cache(selected.id, target, result)
                 items to result
-            }, { (items, result) -> folders = items; page = result; inbox(false) }, { error ->
+            }, { (items, result) ->
+                folders = items; page = result; inbox(false)
+                if (search.isBlank() && currentFilter.isBlank()) task({ storage.cache(selected, target, result) }, {}, {
+                    status.text = "Письма загружены. Не удалось сохранить локальную копию на устройстве."
+                })
+            }, { error ->
                 status.text = fail(error)
                 if (error is WebSessionRequiredException) column.addView(button("Повторить вход") { login() })
                 if (column.childCount < 4) column.addView(button("Повторить") { inbox() })
@@ -275,7 +289,7 @@ class MainActivity : ComponentActivity() {
         if (page.hasMore && !demo) list.addView(button("Загрузить ещё") {
             val selected = account!!; val count = page.nextOffset
             status.text = "Загрузка…"
-            task({ MailRepository.create(this, selected).messages(folder, count, query, filter == "unread", filter == "important") }, { next ->
+            task({ repository(selected).messages(folder, count, query, filter == "unread", filter == "important") }, { next ->
                 page = next.copy(messages = (page.messages + next.messages).distinctBy { it.ref.mid }); inbox(false)
             })
         })
@@ -333,10 +347,10 @@ class MainActivity : ComponentActivity() {
         }
         val selected = account!!
         base("loading"); toolbar("Письмо", true); column.addView(label("Загрузка письма…", color = secondary))
-        task({ MailRepository.create(this, selected).body(ref) }, { body ->
+        task({ repository(selected).body(ref) }, { body ->
             reader(body)
             if (body.summary.unread) {
-                task({ MailRepository.create(this, selected).flag(ref, MailFlag.READ, true) }, {
+                task({ repository(selected).flag(ref, MailFlag.READ, true) }, {
                     getSystemService(NotificationManager::class.java).cancel(selected.id + ":" + ref.folder, ref.mid.hashCode())
                 }, { notice("Письмо открыто, но отметку прочитанности не удалось сохранить. Обновите список позднее.") })
             }
@@ -380,7 +394,7 @@ class MainActivity : ComponentActivity() {
         if (demo) { compose(ComposeDraft(subject = "Re: ${body.summary.subject}")); return }
         val selected = account!!
         task({
-            val raw = MailRepository.create(this, selected).replyAddresses(body.summary.ref, all)
+            val raw = repository(selected).replyAddresses(body.summary.ref, all)
             ComposeDraft(to = raw.first, cc = raw.second, subject = if (body.summary.subject.startsWith("Re:", true)) body.summary.subject else "Re: ${body.summary.subject}",
                 body = "\n\n${body.text.lines().joinToString("\n") { "> $it" }}", replyId = body.messageId)
         }, { compose(it) })
@@ -392,12 +406,12 @@ class MainActivity : ComponentActivity() {
             if (summary.unread) "Пометить прочитанным" else "Пометить непрочитанным",
             if (summary.important) "Убрать из важных" else "Отметить важным", "Переместить в папку")) { _, position ->
             when (position) {
-                0 -> task({ MailRepository.create(this, selected).flag(summary.ref, MailFlag.READ, summary.unread) }, { inbox() })
-                1 -> task({ MailRepository.create(this, selected).flag(summary.ref, MailFlag.IMPORTANT, !summary.important) }, { inbox() })
+                0 -> task({ repository(selected).flag(summary.ref, MailFlag.READ, summary.unread) }, { inbox() })
+                1 -> task({ repository(selected).flag(summary.ref, MailFlag.IMPORTANT, !summary.important) }, { inbox() })
                 2 -> {
                     val targets = folders.filterNot { it.name == summary.ref.folder }
                     AlertDialog.Builder(this).setTitle("Переместить в папку").setItems(targets.map { it.label }.toTypedArray()) { _, index ->
-                        task({ MailRepository.create(this, selected).move(summary.ref, targets[index].name) }, { inbox() })
+                        task({ repository(selected).move(summary.ref, targets[index].name) }, { inbox() })
                     }.setNegativeButton("Отмена", null).show()
                 }
             }
@@ -437,7 +451,7 @@ class MainActivity : ComponentActivity() {
                 .setNegativeButton("Отмена", null).setPositiveButton("Отправить") { _, _ ->
                     sending = true; uncertain = true; saveEditor()
                     status.text = "Отправка… Не закрывайте экран."
-                    task({ MailRepository.create(this, selected).send(current, signature.text.toString()) }, {
+                    task({ repository(selected).send(current, signature.text.toString()) }, {
                         sending = false; editor = null; editorAccount = null
                         storage.clearDraft(selected.id); Toast.makeText(this, "Письмо принято веб-почтой", Toast.LENGTH_LONG).show(); inbox()
                     }, { error -> sending = false; status.text = "Результат не подтверждён. Проверьте Отправленные перед повторной отправкой."; notice(fail(error)) })
@@ -489,7 +503,7 @@ class MainActivity : ComponentActivity() {
     private fun download(ref: MailRef, attachment: MailAttachment) {
         if (demo) return
         val selected = account!!
-        task({ MailRepository.create(this, selected).attachment(ref, attachment.index) }, { bytes ->
+        task({ repository(selected).attachment(ref, attachment.index) }, { bytes ->
             attachmentBytes = bytes
             saveAttachment.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = attachment.type.substringBefore(';').ifBlank { "application/octet-stream" }
@@ -511,7 +525,6 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra("mid"); openMessage(ref); openingNotification = false
     }
     private fun goBack() {
-        if (connecting) { notice("Идёт подключение аккаунта. Дождитесь результата."); return }
         if (sending) { notice("Идёт отправка. Дождитесь результата."); return }
         if (frame.childCount > 1) { frame.removeViewAt(frame.childCount - 1); return }
         if (screen == "compose") { saveEditor(); inbox(); return }

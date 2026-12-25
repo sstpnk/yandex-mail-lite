@@ -39,6 +39,8 @@ open class WebLoginActivity : ComponentActivity() {
     private var mailReady = false
     private var pageEpoch = 0
     private var readingConfig = false
+    private var saving = false
+    private var pendingAccount: MailAccount? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,10 +48,12 @@ open class WebLoginActivity : ComponentActivity() {
         profile = WebProfile.load(this)
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fitsSystemWindows = true }
         val bar = LinearLayout(this)
-        bar.addView(Button(this).apply { text = "Назад"; setOnClickListener { finish() } }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(Button(this).apply { text = "Назад"; setOnClickListener { if (!saving) finish() } }, LinearLayout.LayoutParams(0, -2, 1f))
         bar.addView(Button(this).apply {
             text = "Сменить аккаунт"
             setOnClickListener {
+                if (saving) return@setOnClickListener
+                pendingAccount = null
                 revision++; pageEpoch++; metadata = SessionMetadata(); mailReady = false; choosing = false; readingConfig = false
                 browser.visibility = View.VISIBLE; retry.visibility = View.GONE; progress.visibility = View.GONE
                 status.text = "Выберите аккаунт на странице Яндекса"
@@ -62,14 +66,17 @@ open class WebLoginActivity : ComponentActivity() {
         progress = ProgressBar(this).apply { visibility = View.GONE }; column.addView(progress)
         retry = Button(this).apply {
             text = "Повторить подключение"; visibility = View.GONE
-            setOnClickListener { if (mailReady) connect() else browser.reload() }
+            setOnClickListener { pendingAccount?.let { complete(it) } ?: if (mailReady) connect() else browser.reload() }
         }
         column.addView(retry)
         browser = WebView(this)
         column.addView(browser, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(column)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() { if (browser.visibility == View.VISIBLE && browser.canGoBack()) browser.goBack() else finish() }
+            override fun handleOnBackPressed() {
+                if (saving) return
+                if (browser.visibility == View.VISIBLE && browser.canGoBack()) browser.goBack() else finish()
+            }
         })
         browser.settings.apply {
             javaScriptEnabled = true; domStorageEnabled = true
@@ -94,7 +101,8 @@ open class WebLoginActivity : ComponentActivity() {
                 if (request.isForMainFrame) showFailure("Не удалось загрузить страницу входа. Проверьте соединение и повторите.")
             }
         }
-        browser.loadUrl(MailWebOrigin.LOGIN)
+        val savedCookies = CookieManager.getInstance().getCookie(MailWebOrigin.INBOX)
+        browser.loadUrl(if (savedCookies.isNullOrBlank()) MailWebOrigin.LOGIN else MailWebOrigin.INBOX)
     }
 
     protected open fun installSessionObserver() {
@@ -129,7 +137,7 @@ open class WebLoginActivity : ComponentActivity() {
     protected open fun verifySession(candidate: MailAccount): WebBootstrap = MailRepository.create(this, candidate).bootstrap()
 
     private fun connect() {
-        if (connecting || completed || choosing || readingConfig || !mailReady || !MailWebOrigin.isMail(browser.url ?: "")) return
+        if (connecting || saving || pendingAccount != null || completed || choosing || readingConfig || !mailReady || !MailWebOrigin.isMail(browser.url ?: "")) return
         val cookies = CookieManager.getInstance().getCookie(MailWebOrigin.relative(profile.value("modelsPath")))
         if (cookies.isNullOrBlank()) {
             showFailure("Яндекс ещё не передал почтовую сессию. Нажмите «Сменить аккаунт» и завершите вход.")
@@ -205,11 +213,31 @@ open class WebLoginActivity : ComponentActivity() {
         }
     }
 
+    protected open fun saveSession(account: MailAccount): MailAccount = MailStorage(this).saveAccount(account)
+
     private fun complete(account: MailAccount) {
-        completed = true
-        CookieManager.getInstance().flush()
-        setResult(Activity.RESULT_OK, Intent().putExtra("account", account.toJson().toString()))
-        finish()
+        if (completed || saving) return
+        pendingAccount = account
+        saving = true; choosing = false; retry.isEnabled = false; progress.visibility = View.VISIBLE
+        status.text = "Сохранение аккаунта на этом устройстве…"
+        worker.execute {
+            try {
+                val saved = saveSession(account)
+                runOnUiThread {
+                    saving = false
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    completed = true; pendingAccount = null
+                    CookieManager.getInstance().flush()
+                    setResult(Activity.RESULT_OK, Intent().putExtra("accountId", saved.id))
+                    finish()
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    saving = false
+                    if (!isFinishing && !isDestroyed) showFailure("Вход выполнен, но Android не смог сохранить аккаунт в защищённом хранилище. Повторите сохранение.")
+                }
+            }
+        }
     }
 
     override fun onDestroy() { browser.stopLoading(); browser.destroy(); worker.shutdownNow(); super.onDestroy() }

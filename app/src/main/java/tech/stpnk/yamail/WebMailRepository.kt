@@ -125,7 +125,6 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
             MailWebOrigin.encode(part.partId) + "&ids=" + MailWebOrigin.encode(ref.mid) + "&name=" + MailWebOrigin.encode(part.name))
     }
 
-    fun syncState(): NewMailState = MailRules.nextState(account.webUid, messages("INBOX").messages, null)
     fun newMail(previous: NewMailState?): Pair<NewMailState, List<MailSummary>> {
         val messages = messages("INBOX").messages
         return MailRules.nextState(account.webUid, messages, previous) to MailRules.newMessages(previous, account.webUid, messages)

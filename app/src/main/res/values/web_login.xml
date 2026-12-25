@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Я.Почта Lite</string>
+    <string name="saved_session_unavailable">Android не смог открыть сохранённую сессию. Данные не удалены.</string>
 </resources>

@@ -24,9 +24,15 @@ import java.util.concurrent.TimeUnit
 class SessionTestActivity : WebLoginActivity() {
     var candidate: MailAccount? = null
     var failure: Exception? = null
+    var saveFailure: Exception? = null
+    var savedAccount: MailAccount? = null
     val called = CountDownLatch(1)
     val returned = CountDownLatch(1)
     override fun installSessionObserver() { }
+    override fun saveSession(account: MailAccount): MailAccount {
+        saveFailure?.let { throw it }
+        return account.copy(id = "saved-id").also { savedAccount = it }
+    }
     override fun verifySession(candidate: MailAccount): WebBootstrap {
         this.candidate = candidate
         called.countDown()
@@ -79,9 +85,26 @@ class WebLoginActivityTest {
         assertEquals(View.INVISIBLE, browser.visibility)
         val result = shadowOf(activity)
         assertEquals(Activity.RESULT_OK, result.resultCode)
-        val account = MailAccount.fromJson(org.json.JSONObject(result.resultIntent.getStringExtra("account")!!))
+        assertEquals("saved-id", result.resultIntent.getStringExtra("accountId"))
+        assertFalse(result.resultIntent.hasExtra("account"))
+        val account = activity.savedAccount!!
         assertEquals("7", account.webUid)
         assertEquals("server-key", account.ckey)
+    }
+    @Test fun failedSecureSaveKeepsLoginOpenAndRetriesWithoutReauthentication() {
+        activity.saveFailure = java.security.GeneralSecurityException("Synthetic storage failure")
+        mailLoaded()
+        awaitUi { texts().any { it.contains("не смог сохранить аккаунт") } }
+        assertFalse(activity.isFinishing)
+        assertNull(activity.savedAccount)
+        val candidate = activity.candidate
+        activity.failure = IllegalStateException("Authentication must not run again")
+        activity.saveFailure = null
+        val retry = views(activity.findViewById(android.R.id.content)).filterIsInstance<Button>().single { it.text == "Повторить подключение" }
+        retry.performClick()
+        awaitUi { activity.isFinishing }
+        assertSame(candidate, activity.candidate)
+        assertEquals("saved-id", activity.savedAccount!!.id)
     }
     @Test fun serverFailureShowsNativeErrorAndRetryInsteadOfWebInbox() {
         activity.failure = WebMailException("Веб-почта отклонила подключение приложения.")

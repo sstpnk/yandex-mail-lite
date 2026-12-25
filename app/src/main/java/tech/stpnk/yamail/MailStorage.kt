@@ -36,12 +36,14 @@ class MailStorage(context: Context) {
         return cipher.doFinal(data.copyOfRange(12, data.size)).toString(Charsets.UTF_8)
     }
 
-    @Synchronized private fun write(name: String, value: String) {
+    @Synchronized private fun write(name: String, value: String, activeAccountId: String? = null) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
         val encrypted = Base64.encodeToString(cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
-        check(preferences.edit().putString(name, encrypted).commit()) { "Не удалось сохранить данные на устройстве" }
+        val editor = preferences.edit().putString(name, encrypted)
+        if (activeAccountId != null) editor.putString("active", activeAccountId)
+        check(editor.commit()) { "Не удалось сохранить данные на устройстве" }
     }
 
     fun accounts(): List<MailAccount> = synchronized(accountLock) {
@@ -49,12 +51,16 @@ class MailStorage(context: Context) {
         (0 until array.length()).map { MailAccount.fromJson(array.getJSONObject(it)) }
     }
 
-    fun saveAccount(account: MailAccount): Unit = synchronized(accountLock) {
-        val list = accounts().filterNot { it.id == account.id || it.email.equals(account.email, true) } + account
+    fun saveAccount(account: MailAccount): MailAccount = synchronized(accountLock) {
+        require(account.hasWebSession) { "Почтовая сессия не подтверждена" }
+        val saved = accounts()
+        val existing = saved.find { it.webUid == account.webUid } ?: saved.find { it.email.equals(account.email, true) }
+        val connected = account.copy(id = existing?.id ?: account.id)
+        val list = saved.filterNot { it.id == connected.id || it.webUid == connected.webUid || it.email.equals(connected.email, true) } + connected
         val array = JSONArray()
         list.forEach { array.put(it.toJson()) }
-        write("accounts", array.toString())
-        activeId = account.id
+        write("accounts", array.toString(), connected.id)
+        connected
     }
 
     fun removeAccount(id: String): Unit = synchronized(accountLock) {
@@ -104,20 +110,33 @@ class MailStorage(context: Context) {
         }.toString())
     }
 
-    fun cache(id: String, folder: String, page: MailPage) {
+    fun cache(account: MailAccount, folder: String, page: MailPage): Unit = synchronized(accountLock) {
+        if (accounts().none { it.id == account.id && it.webUid == account.webUid }) return
+        val id = account.id
         val rows = JSONArray()
         page.messages.take(100).forEach { rows.put(JSONObject().put("mid", it.ref.mid).put("fid", it.ref.folder).put("from", it.from).put("subject", it.subject)
             .put("date", it.date).put("unread", it.unread).put("important", it.important).put("attachment", it.attachment)
             .put("snippet", it.snippet).put("count", it.count)) }
         write("$id:cache", JSONObject().put("webVersion", 1).put("folder", folder).put("rows", rows).toString())
+        if (folder == "INBOX" && state(id)?.accountUid != account.webUid) {
+            setState(id, MailRules.nextState(account.webUid, page.messages, null))
+        }
     }
     fun cached(id: String, folder: String): MailPage? {
-        val json = JSONObject(read("$id:cache") ?: return null)
-        if (json.optInt("webVersion") != 1 || json.getString("folder") != folder) return null
-        val rows = json.getJSONArray("rows")
-        return MailPage((0 until rows.length()).map { rows.getJSONObject(it).let { row ->
-            MailSummary(MailRef(row.getString("fid"), row.getString("mid")), row.getString("from"), row.getString("subject"),
-                row.getLong("date"), row.getBoolean("unread"), row.getBoolean("important"), row.getBoolean("attachment"), row.optString("snippet"), row.optInt("count", 1))
-        } }, false)
+        try {
+            val json = JSONObject(read("$id:cache") ?: return null)
+            if (json.optInt("webVersion") != 1 || json.getString("folder") != folder) return null
+            val rows = json.getJSONArray("rows")
+            return MailPage((0 until rows.length()).map { rows.getJSONObject(it).let { row ->
+                MailSummary(MailRef(row.getString("fid"), row.getString("mid")), row.getString("from"), row.getString("subject"),
+                    row.getLong("date"), row.getBoolean("unread"), row.getBoolean("important"), row.getBoolean("attachment"), row.optString("snippet"), row.optInt("count", 1))
+            } }, false)
+        } catch (_: java.security.GeneralSecurityException) {
+            // A damaged optional cache must not invalidate a verified account.
+        } catch (_: org.json.JSONException) {
+        } catch (_: IllegalArgumentException) {
+        }
+        preferences.edit().remove("$id:cache").apply()
+        return null
     }
 }
