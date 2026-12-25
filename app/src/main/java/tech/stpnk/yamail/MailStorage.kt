@@ -93,6 +93,16 @@ class MailStorage(context: Context) {
         .put("uncertain", draft.uncertain).apply { draft.signature?.let { put("signature", it) } }.toString())
     fun clearDraft(id: String) { preferences.edit().remove("$id:draft").apply() }
 
+    fun oauthAttempt(): OAuthAttempt? = read("oauth-attempt")?.let { text ->
+        val json = JSONObject(text)
+        OAuthAttempt(json.getString("clientId"), json.getString("email"), json.getString("verifier"),
+            json.getString("state"), json.getLong("createdAt"))
+    }
+    fun saveOAuthAttempt(attempt: OAuthAttempt) = write("oauth-attempt", JSONObject().put("clientId", attempt.clientId)
+        .put("email", attempt.email).put("verifier", attempt.verifier).put("state", attempt.state)
+        .put("createdAt", attempt.createdAt).toString())
+    fun clearOAuthAttempt() { check(preferences.edit().remove("oauth-attempt").commit()) { "Не удалось завершить локальный вход" } }
+
     fun cache(id: String, folder: String, page: MailPage) {
         val rows = JSONArray()
         page.messages.take(100).forEach { rows.put(JSONObject().put("uid", it.ref.uid).put("from", it.from).put("subject", it.subject)

@@ -25,8 +25,9 @@ and background delivery before the main UI implementation.
 
 The repository is connected to `https://github.com/sstpnk/yandex-mail-lite.git`.
 Android implementation started on 25 December 2026. The first release uses
-native Kotlin screens and standard IMAP/SMTP with an optional Yandex LoginSDK
-integration. Authentication and real-device delivery remain validation gates.
+native Kotlin screens and standard IMAP/SMTP. Yandex sign-in uses the registered
+verification-code redirect with PKCE S256 and the system browser.
+Authentication and real-device delivery remain validation gates.
 
 See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for implemented
 features, verification, and remaining work; [docs/AUTH_SETUP.md](docs/AUTH_SETUP.md)

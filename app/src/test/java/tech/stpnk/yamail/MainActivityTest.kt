@@ -15,8 +15,6 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlertDialog
-import org.robolectric.Shadows.shadowOf
-import com.yandex.authsdk.YandexAuthOptions
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -40,16 +38,13 @@ class MainActivityTest {
         assertTrue(views().any { (it as? EditText)?.hint == "Пароль приложения" })
         assertTrue(views().any { (it as? TextView)?.text == "Войти через Яндекс ID" })
     }
-    @Test fun oauthSetupMatchesBuildConfiguration() {
+    @Test fun oauthRequiresConfigurationAndAnEmail() {
         click("Войти через Яндекс ID")
+        val message = ShadowAlertDialog.getLatestAlertDialog().findViewById<TextView>(android.R.id.message).text.toString()
         if (BuildConfig.YANDEX_CLIENT_ID.isBlank()) {
-            val message = ShadowAlertDialog.getLatestAlertDialog().findViewById<TextView>(android.R.id.message).text.toString()
             assertTrue(message.contains("собственная регистрация"))
         } else {
-            assertEquals(BuildConfig.YANDEX_CLIENT_ID, YandexAuthOptions(activity, loggingEnabled = false).clientId)
-            val intent = shadowOf(activity).nextStartedActivityForResult?.intent
-            assertNotNull(intent)
-            assertTrue(intent!!.component!!.className.startsWith("com.yandex.authsdk."))
+            assertTrue(message.contains("Укажите полный адрес"))
         }
     }
     @Test fun demoInboxReaderAndBackWork() {

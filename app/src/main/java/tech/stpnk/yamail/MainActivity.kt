@@ -3,12 +3,7 @@ package tech.stpnk.yamail
 import android.Manifest
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
-import com.yandex.authsdk.YandexAuthSdk
-import com.yandex.authsdk.YandexAuthOptions
-import com.yandex.authsdk.YandexAuthLoginOptions
-import com.yandex.authsdk.YandexAuthResult
 import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.Intent
@@ -55,7 +50,7 @@ class MainActivity : ComponentActivity() {
     private var demo = false
     private var editor: (() -> ComposeDraft)? = null
     private var editorAccount: String? = null
-    private var oauthLauncher: ActivityResultLauncher<YandexAuthLoginOptions>? = null
+    private var pendingOAuthAccount: MailAccount? = null
     private var connecting = false
     private var sending = false
     private var web: WebView? = null
@@ -82,28 +77,16 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { goBack() }
         })
-        if (BuildConfig.YANDEX_CLIENT_ID.isNotBlank()) {
-            val sdk = YandexAuthSdk.create(YandexAuthOptions(this, loggingEnabled = false))
-            oauthLauncher = registerForActivityResult(sdk.contract) { result ->
-                when (result) {
-                    is YandexAuthResult.Success -> {
-                        if (!connecting) {
-                            connecting = true; status.text = "Подключение аккаунта…"
-                            task({ OAuthProfile.account(result.token.value, result.token.expiresIn) }, { candidate ->
-                                connecting = false; connectAccount(candidate)
-                            }, { error -> connecting = false; notice(fail(error)) })
-                        }
-                    }
-                    is YandexAuthResult.Failure -> notice("Яндекс ID не завершил вход. Проверьте регистрацию приложения и повторите.")
-                    YandexAuthResult.Cancelled -> Unit
-                }
-            }
-        }
         try {
             val accounts = storage.accounts()
             account = accounts.find { it.id == storage.activeId } ?: accounts.firstOrNull()
             folder = state?.getString("folder") ?: "INBOX"
-            if (account == null) login() else if (state?.getString("screen") == "compose") compose(storage.draft(account!!.id)) else inbox()
+            val attempt = storage.oauthAttempt()
+            if (attempt != null && attempt.isCurrent(BuildConfig.YANDEX_CLIENT_ID)) oauthCode(attempt)
+            else {
+                if (attempt != null) storage.clearOAuthAttempt()
+                if (account == null) login() else if (state?.getString("screen") == "compose") compose(storage.draft(account!!.id)) else inbox()
+            }
             if (account != null && intent.hasExtra("uid")) openNotification(intent)
         } catch (_: java.security.GeneralSecurityException) {
             login("Android не смог открыть защищённое хранилище. Данные не удалены.")
@@ -201,16 +184,20 @@ class MainActivity : ComponentActivity() {
         val content = vertical().apply { setPadding(dp(12), dp(24), dp(12), dp(24)) }
         content.addView(label("Я.Почта Lite", 28f, bold = true))
         content.addView(label("Ваша почта. Без рекламы и лишних сервисов.", color = secondary))
+        val email = field("Адрес Яндекс Почты").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS }
+        content.addView(email)
         content.addView(button("Войти через Яндекс ID") {
-            val launcher = oauthLauncher
-            if (launcher == null) notice("Для этой сборки ещё не подключена собственная регистрация Яндекс ID. До её настройки можно использовать пароль приложения.")
-            else if (!connecting) launcher.launch(YandexAuthLoginOptions())
+            if (BuildConfig.YANDEX_CLIENT_ID.isBlank()) notice("Для этой сборки ещё не подключена собственная регистрация Яндекс ID. До её настройки можно использовать пароль приложения.")
+            else if (!connecting) {
+                val address = email.text.toString().trim()
+                if (!android.util.Patterns.EMAIL_ADDRESS.matcher(address).matches()) notice("Укажите полный адрес Яндекс Почты перед входом")
+                else startOAuth(address)
+            }
         })
         content.addView(label("Или подключите ящик отдельным паролем приложения.", color = secondary))
         if (message.isNotBlank()) content.addView(label(message, color = Color.rgb(255, 170, 140)))
-        val email = field("Адрес Яндекс Почты").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS }
         val password = field("Пароль приложения").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
-        content.addView(email); content.addView(password)
+        content.addView(password)
         content.addView(label("Используйте отдельный пароль для почтовой программы, а не основной пароль аккаунта. Он хранится зашифрованным только на телефоне.", 14f, secondary))
         val connect = button("Подключить почту") {
             val address = email.text.toString().trim()
@@ -226,6 +213,54 @@ class MainActivity : ComponentActivity() {
         fillScroll(content)
     }
 
+    private fun startOAuth(email: String) {
+        val attempt = YandexOAuth.begin(BuildConfig.YANDEX_CLIENT_ID, email)
+        try { storage.saveOAuthAttempt(attempt) }
+        catch (_: java.security.GeneralSecurityException) { notice("Android не смог сохранить защищённое состояние входа. Попробуйте ещё раз."); return }
+        pendingOAuthAccount = null
+        oauthCode(attempt)
+        external(YandexOAuth.authorizationUrl(attempt))
+    }
+
+    private fun oauthCode(attempt: OAuthAttempt) {
+        base("oauth")
+        toolbar("Вход через Яндекс", true)
+        val content = vertical()
+        content.addView(label(attempt.email, 19f, bold = true))
+        content.addView(label("1. В браузере выберите этот же аккаунт и разрешите доступ к почте.\n\n2. Скопируйте одноразовый код со страницы Яндекса.\n\n3. Вернитесь сюда и вставьте код.", color = secondary))
+        val input = field("Код подтверждения").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        content.addView(input)
+        status = label("Код действует 10 минут. Отправлять его в чат не нужно.", 13f, secondary)
+        content.addView(status)
+        content.addView(button("Подключить почту") {
+            if (connecting) return@button
+            pendingOAuthAccount?.let { connectAccount(it); return@button }
+            if (!attempt.isCurrent(BuildConfig.YANDEX_CLIENT_ID)) { notice("Время входа истекло. Нажмите «Начать заново»."); return@button }
+            val enteredCode = input.text.toString()
+            try { YandexOAuth.code(enteredCode, attempt) }
+            catch (_: Exception) { notice("Вставьте одноразовый код с открытой страницы Яндекса."); return@button }
+            connecting = true; status.text = "Подтверждение кода…"
+            task({ YandexOAuth.exchange(attempt, enteredCode).also { storage.clearOAuthAttempt() } }, { candidate ->
+                connecting = false; pendingOAuthAccount = candidate
+                input.text.clear(); input.visibility = View.GONE
+                status.text = "Разрешение получено. Подключение почты…"
+                connectAccount(candidate)
+            }, { error -> connecting = false; status.text = fail(error) })
+        })
+        content.addView(button("Открыть страницу Яндекса") {
+            if (!connecting) {
+                if (attempt.isCurrent(BuildConfig.YANDEX_CLIENT_ID)) external(YandexOAuth.authorizationUrl(attempt))
+                else notice("Время входа истекло. Нажмите «Начать заново».")
+            }
+        })
+        content.addView(button("Начать заново") { if (!connecting) startOAuth(attempt.email) })
+        content.addView(button("Отмена") { if (!connecting) { storage.clearOAuthAttempt(); pendingOAuthAccount = null; login() } })
+        fillScroll(content)
+    }
+
     private fun connectAccount(candidate: MailAccount) {
         if (connecting) return
         connecting = true; status.text = "Подключение…"
@@ -236,9 +271,11 @@ class MainActivity : ComponentActivity() {
             val items = repository.folders()
             val baseline = repository.syncState()
             storage.saveAccount(connected); storage.setState(connected.id, baseline)
+            storage.clearOAuthAttempt()
             connected to items
         }, { (connected, items) ->
-            connecting = false; account = connected; folders = items; folder = "INBOX"; demo = false; inbox()
+            connecting = false; pendingOAuthAccount = null
+            account = connected; folders = items; folder = "INBOX"; demo = false; inbox()
         }, { error -> connecting = false; status.text = fail(error) })
     }
 
@@ -544,6 +581,7 @@ class MainActivity : ComponentActivity() {
         if (connecting) { notice("Идёт подключение аккаунта. Дождитесь результата."); return }
         if (sending) { notice("Идёт отправка. Дождитесь результата."); return }
         if (frame.childCount > 1) { frame.removeViewAt(frame.childCount - 1); return }
+        if (screen == "oauth") { storage.clearOAuthAttempt(); pendingOAuthAccount = null; login(); return }
         if (screen == "compose") { saveEditor(); inbox(); return }
         if (screen in listOf("reader", "settings", "loading")) { inbox(); return }
         if (screen == "login" && account != null) { inbox(); return }
