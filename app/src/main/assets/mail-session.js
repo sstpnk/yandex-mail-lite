@@ -1,14 +1,31 @@
 (() => {
-    if (window !== window.top || window.yamailObserved) return;
+    if (window !== window.top) return;
+    if (window.yamailObserved) { window.yamailReadConfig(); return; }
     window.yamailObserved = true;
     const report = value => {
-        if (!value || typeof value !== 'object') return;
+        if (!value || typeof value !== 'object') return {};
         const out = {};
-        for (const [source, target] of [['_uid', 'uid'], ['uid', 'uid'], ['_ckey', 'ckey'], ['ckey', 'ckey'], ['_service', 'service'], ['_version', 'version']]) {
+        for (const [source, target] of [['_uid', 'uid'], ['uid', 'uid'], ['_ckey', 'ckey'], ['ckey', 'ckey'], ['_service', 'service'], ['_version', 'version'], ['version', 'version']]) {
             if (typeof value[source] === 'string' || typeof value[source] === 'number') out[target] = String(value[source]);
         }
-        if (Object.keys(out).length) window.yamailSession.postMessage(JSON.stringify(out));
+        if (Object.keys(out).length && window.yamailSession) window.yamailSession.postMessage(JSON.stringify(out));
+        return out;
     };
+    window.yamailReadConfig = () => {
+        const source = window.yamailConfigSource || {};
+        let metadata = {};
+        const element = source.elementId && document.getElementById(source.elementId);
+        const text = element && element.textContent;
+        if (typeof text === 'string' && text.length <= 2 * 1024 * 1024) {
+            try { metadata = report(JSON.parse(text)); } catch (_) { /* The configuration may still be loading. */ }
+        }
+        const global = source.globalName && window[source.globalName];
+        if (global && typeof global === 'object') metadata = report(global);
+        return metadata;
+    };
+    window.yamailReadConfig();
+    document.addEventListener('DOMContentLoaded', window.yamailReadConfig, { once: true });
+    window.addEventListener('load', window.yamailReadConfig, { once: true });
     const observe = value => {
         if (!value || !Array.isArray(value.models)) return;
         report(value);

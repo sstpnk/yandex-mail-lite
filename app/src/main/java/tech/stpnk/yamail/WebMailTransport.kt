@@ -17,6 +17,11 @@ class WebProfile(private val json: JSONObject) {
     fun model(operation: String): String = json.getJSONObject("models").getString(operation)
     fun action(operation: String): String = json.getJSONObject("actions").getString(operation)
     fun value(name: String): String = json.getString(name)
+    fun sessionScript(context: Context): String {
+        val source = json.optJSONObject("sessionConfig") ?: JSONObject()
+        val config = JSONObject().put("elementId", source.optString("elementId")).put("globalName", source.optString("globalName"))
+        return "window.yamailConfigSource = $config;\n" + context.assets.open("mail-session.js").bufferedReader().use { it.readText() }
+    }
     companion object {
         fun load(context: Context) = WebProfile(context.assets.open("mail-profile.json").bufferedReader().use { JSONObject(it.readText()) })
     }

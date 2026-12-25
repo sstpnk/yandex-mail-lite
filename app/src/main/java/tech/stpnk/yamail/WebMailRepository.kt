@@ -20,7 +20,7 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
         if (account.ckey.isNotBlank()) request.put("_ckey", account.ckey)
         val response = transport.post(profile.value(if (compose) "composeModelsPath" else "modelsPath"), request)
         val uid = response.optString("uid")
-        if (account.webUid.isNotBlank() && uid != account.webUid) throw WebSessionRequiredException()
+        if (!uid.matches(Regex("[0-9]{1,30}")) || (account.webUid.isNotBlank() && uid != account.webUid)) throw WebSessionRequiredException()
         val rows = response.optJSONArray("models") ?: throw WebMailException("Не удалось прочитать ответ веб-почты")
         val result = mutableMapOf<String, Any>()
         for ((operation, _) in requests) {
@@ -32,7 +32,9 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
                 throw WebMailException("Веб-почта не подтвердила действие")
             result[operation] = data
         }
-        if (uid.isNotBlank()) transport.validated(uid)
+        val identity = result["identity"] as? JSONObject
+        if (identity != null && identity.optString("uid") != uid) throw WebSessionRequiredException()
+        transport.validated(uid)
         return result
     }
 

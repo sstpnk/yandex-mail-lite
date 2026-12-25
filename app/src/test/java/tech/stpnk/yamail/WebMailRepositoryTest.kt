@@ -47,12 +47,25 @@ class WebMailRepositoryTest {
                 "accounts" to JSONArray().put(JSONObject().put("uid", "1").put("default_email", "person@example.invalid"))
             )
         }
-        val result = MailRepository(account.copy(ckey = ""), profile, transport).bootstrap()
+        val result = MailRepository(account.copy(webUid = "", ckey = ""), profile, transport).bootstrap()
         assertEquals("fresh-key", result.account.ckey)
         assertEquals("fresh-label", result.account.importantLabel)
         assertEquals("person@example.invalid", result.account.email)
         assertFalse(transport.lastRequest.has("_ckey"))
+        assertFalse(transport.lastRequest.has("_uid"))
         assertTrue(result.account.hasWebSession)
+    }
+    @Test fun missingResponseIdentityIsNotAcceptedDuringCookieOnlyBootstrap() {
+        val transport = Transport().apply { uid = "" }
+        try { MailRepository(account.copy(webUid = "", ckey = ""), profile, transport).bootstrap(); fail() }
+        catch (_: WebSessionRequiredException) { }
+        assertEquals("", transport.validatedUid)
+    }
+    @Test fun bootstrapRejectsConflictingIdentityBeforeSavingCookies() {
+        val transport = Transport().apply { payloads = mapOf("identity" to JSONObject().put("uid", "2")) }
+        try { MailRepository(account.copy(webUid = ""), profile, transport).bootstrap(); fail() }
+        catch (_: WebSessionRequiredException) { }
+        assertEquals("", transport.validatedUid)
     }
     @Test fun failedModelIsNotTreatedAsSuccessfulMutation() {
         val transport = Transport().apply { status = "error" }

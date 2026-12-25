@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Я.Почта Lite</string>
-    <string name="update_webview">Для входа обновите Android System WebView или Chrome через магазин приложений</string>
 </resources>
