@@ -24,7 +24,11 @@ android {
     sourceSets { main { assets.srcDir generatedProfile } }
     testOptions {
         unitTests.includeAndroidResources = true
-        unitTests.all { systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2' }
+        unitTests.all {
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+            if (project.hasProperty('uiSnapshots')) systemProperty 'yamail.uiPreviewDir', rootProject.file('.local/ui-preview').absolutePath
+            else exclude '**/UiPreviewTest.class'
+        }
     }
     signingConfigs {
         localRelease {

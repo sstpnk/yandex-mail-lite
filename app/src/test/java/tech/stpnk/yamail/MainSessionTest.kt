@@ -142,6 +142,7 @@ class MainSessionTest {
         assertFalse(texts().contains("Повторить"))
         views(activity.findViewById(android.R.id.content)).single { it.contentDescription == "Открыть меню" }.performClick()
         assertEquals(1, texts().count { it == "Parent" })
+        views(activity.findViewById(android.R.id.content)).single { it.contentDescription == "Вложенные папки: Parent" }.performClick()
         assertEquals(1, texts().count { it == "Child" })
     }
     @Test fun responseFormatErrorRemovesLoadingTextAndDoesNotExposePayload() {

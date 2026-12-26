@@ -66,18 +66,37 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
 
     fun folders(): List<MailFolder> {
         val data = model("folders") as JSONObject
-        return data.getJSONArray("folders").objects().map {
+        val rows = data.getJSONArray("folders").objects()
+        val parents = mutableMapOf<String, String>()
+        rows.forEach { parent -> parent.optJSONArray("subfolder")?.let { children ->
+            for (i in 0 until children.length()) if (children.opt(i) is String) parents[children.getString(i)] = parent.getString("fid")
+        } }
+        return rows.map {
             val symbol = it.optString("symbol")
             val name = if (symbol == "inbox") "INBOX" else it.getString("fid")
-            MailFolder(name, it.optString("name"), it.optInt("new"), listOf(symbol))
+            MailFolder(name, MailPresentation.folderName(symbol, it.optString("name")), it.optInt("new"), listOf(symbol), parents[it.getString("fid")].orEmpty(), it.optInt("count"))
         }
     }
 
+    fun accountProfile(): MailSummary {
+        val settings = model("settings") as JSONObject
+        val name = settings.optString("from_name").ifBlank { account.email }
+        val address = "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\" <${account.email}>"
+        val avatars = model("avatars", JSONObject().put("parsed", JSONArray().put(address).toString())) as JSONObject
+        val avatar = avatars.optJSONObject(address)
+        return MailSummary(MailRef("", ""), name, "", 0, false, false, false, senderEmail = account.email,
+            avatarUrl = avatar?.optString("url").orEmpty(), avatarText = avatar?.optString("mono").orEmpty(), avatarColor = avatar?.optString("color").orEmpty())
+    }
+
     private fun fid(folder: String) = if (folder == "INBOX") account.inboxFid else folder
-    fun messages(folder: String, offset: Int = 0, query: String = "", unread: Boolean = false, important: Boolean = false): MailPage {
+    fun messages(folder: String, offset: Int = 0, query: String = "", unread: Boolean = false, important: Boolean = false,
+                 category: String = "", attachments: Boolean = false): MailPage {
         val params = JSONObject().put("first", offset).put("mcount", 30)
-        params.put(if (query.isNotBlank() || unread) "search_fid" else "fid", fid(folder))
+        params.put("threaded", "yes")
+        if (category.isNotBlank()) params.put("tab", profile.category(category))
+        else params.put(if (query.isNotBlank() || unread || attachments) "search_fid" else "fid", fid(folder))
         if (query.isNotBlank() || unread) params.put("request", query)
+        if (attachments) params.put("has_attachments", "yes")
         if (unread) params.put("search_unread", "yes")
         if (important) {
             if (account.importantLabel.isBlank()) throw WebMailException("Метка важных писем недоступна")
@@ -156,11 +175,20 @@ object WebMailData {
 
     fun summary(data: JSONObject, importantLabel: String): MailSummary {
         val labels = data.optJSONArray("lid")
+        val sender = data.optJSONArray("field")?.objects()?.firstOrNull { it.optString("type") == "from" }
+        val email = sender?.optString("email") ?: ""
+        val name = sender?.optString("name")?.trim()?.trim('"').orEmpty().ifBlank { email }.ifBlank { "Без отправителя" }
+        val avatar = sender?.optJSONObject("avatar")
+        val attachments = data.optJSONArray("attachments")?.objects() ?: emptyList()
+        val preview = attachments.firstOrNull { it.optString("preview_url").isNotBlank() }
+            ?: attachments.firstOrNull { it.optString("mime_type").startsWith("image/") && it.optLong("size") in 1..2 * 1024 * 1024 }
         return MailSummary(MailRef(data.getString("fid"), data.optString("last_mid").ifBlank { data.getString("mid") }),
-            address(data, "from").ifBlank { "Без отправителя" }, data.optString("subject").ifBlank { "Без темы" },
-            (data.optJSONObject("date")?.optLong("timestamp") ?: 0L) * 1000,
+            name, data.optString("subject").ifBlank { "Без темы" },
+            data.optJSONObject("date")?.optLong("timestamp") ?: 0L,
             data.optInt("new") > 0, importantLabel.isNotBlank() && labels != null && (0 until labels.length()).any { labels.optString(it) == importantLabel },
-            (data.optJSONArray("attachments")?.length() ?: 0) > 0, data.optString("firstline"), data.optInt("count", 1))
+            attachments.isNotEmpty(), data.optString("firstline"), data.optInt("count", 1), email,
+            avatar?.optString("url").orEmpty(), avatar?.optString("mono").orEmpty(), avatar?.optString("color").orEmpty(),
+            preview?.optString("preview_url").orEmpty().ifBlank { preview?.optString("download_url").orEmpty() }, (preview ?: attachments.firstOrNull())?.optString("name").orEmpty())
     }
     fun page(data: JSONObject, importantLabel: String, offset: Int): MailPage {
         val rows = data.getJSONArray("messages").objects()

@@ -16,11 +16,14 @@ data class MailAccount(val id: String, val email: String, val cookies: String = 
             json.optString("importantLabel"), json.optString("service"), json.optString("version"), json.optString("userAgent"))
     }
 }
-data class MailFolder(val name: String, val label: String, val unread: Int, val attributes: List<String>)
+data class MailFolder(val name: String, val label: String, val unread: Int, val attributes: List<String>,
+                      val parent: String = "", val total: Int = 0)
 data class MailRef(val folder: String, val mid: String)
 data class MailSummary(val ref: MailRef, val from: String, val subject: String, val date: Long,
                        val unread: Boolean, val important: Boolean, val attachment: Boolean,
-                       val snippet: String = "", val count: Int = 1)
+                       val snippet: String = "", val count: Int = 1, val senderEmail: String = "",
+                       val avatarUrl: String = "", val avatarText: String = "", val avatarColor: String = "",
+                       val thumbnailUrl: String = "", val attachmentName: String = "")
 data class MailPage(val messages: List<MailSummary>, val hasMore: Boolean, val nextOffset: Int = messages.size)
 data class MailAttachment(val index: Int, val name: String, val type: String, val size: Int, val partId: String = "")
 data class MailBody(val summary: MailSummary, val to: String, val cc: String, val text: String,

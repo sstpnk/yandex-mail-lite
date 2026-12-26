@@ -16,6 +16,10 @@ class WebMailException(message: String) : IOException(message)
 class WebProfile(private val json: JSONObject) {
     fun model(operation: String): String = json.getJSONObject("models").getString(operation)
     fun action(operation: String): String = json.getJSONObject("actions").getString(operation)
+    fun category(name: String): String = json.getJSONObject("tabs").getString(name)
+    fun imageHosts(): Set<String> = json.optJSONArray("imageHosts")?.let { values ->
+        (0 until values.length()).map { values.getString(it) }.toSet()
+    } ?: emptySet()
     fun value(name: String): String = json.getString(name)
     fun sessionScript(context: Context): String {
         val source = json.optJSONObject("sessionConfig") ?: JSONObject()

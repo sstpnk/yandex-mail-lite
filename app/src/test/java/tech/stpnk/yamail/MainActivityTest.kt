@@ -46,10 +46,7 @@ class MainActivityTest {
     }
     @Test fun demoInboxReaderAndBackWork() {
         openDemo()
-        click("Встреча и материалы")
-        // The text belongs to the clickable row, so invoke its row ancestor.
-        val subject = views().filterIsInstance<TextView>().first { it.text == "Встреча и материалы" }
-        (subject.parent.parent as View).performClick()
+        views().first { (it.tag as? MailRef)?.mid == "demo-2" }.performClick()
         assertTrue(views().filterIsInstance<TextView>().any { it.text.toString().startsWith("Это вымышленное письмо") })
         activity.onBackPressedDispatcher.onBackPressed()
         assertTrue(views().filterIsInstance<TextView>().any { it.text.toString().startsWith("Предпросмотр") })
@@ -65,8 +62,8 @@ class MainActivityTest {
         openDemo()
         views().first { it.contentDescription == "Написать" }.performClick()
         val fields = views().filterIsInstance<EditText>()
-        assertTrue(fields.any { it.hint == "Кому" })
-        assertTrue(fields.any { it.hint == "Тема" })
+        assertTrue(fields.any { it.contentDescription == "Кому" })
+        assertTrue(fields.any { it.contentDescription == "Тема" })
         val body = fields.first { it.hint == "Текст письма" }
         body.setText("Новый текст")
         assertEquals("Алексей (подпись)", fields.first { it.hint == "Подпись" }.text.toString())

@@ -83,11 +83,11 @@ class MailStorage(context: Context) {
 
     fun state(id: String): NewMailState? {
         val json = JSONObject(read("$id:sync") ?: return null)
-        if (!json.has("accountUid")) return null
+        if (json.optInt("timeVersion") != 2) return null
         val ids = json.getJSONArray("knownIds")
         return NewMailState(json.getString("accountUid"), (0 until ids.length()).map { ids.getString(it) }, json.getLong("newestDate"))
     }
-    fun setState(id: String, state: NewMailState) = write("$id:sync", JSONObject().put("accountUid", state.accountUid)
+    fun setState(id: String, state: NewMailState) = write("$id:sync", JSONObject().put("timeVersion", 2).put("accountUid", state.accountUid)
         .put("knownIds", JSONArray(state.knownIds)).put("newestDate", state.newestDate).toString())
     fun signature(id: String): String = read("$id:signature") ?: ""
     fun setSignature(id: String, text: String) = write("$id:signature", text)
@@ -116,8 +116,9 @@ class MailStorage(context: Context) {
         val rows = JSONArray()
         page.messages.take(100).forEach { rows.put(JSONObject().put("mid", it.ref.mid).put("fid", it.ref.folder).put("from", it.from).put("subject", it.subject)
             .put("date", it.date).put("unread", it.unread).put("important", it.important).put("attachment", it.attachment)
-            .put("snippet", it.snippet).put("count", it.count)) }
-        write("$id:cache", JSONObject().put("webVersion", 1).put("folder", folder).put("rows", rows).toString())
+            .put("snippet", it.snippet).put("count", it.count).put("senderEmail", it.senderEmail).put("avatarUrl", it.avatarUrl)
+            .put("avatarText", it.avatarText).put("avatarColor", it.avatarColor).put("thumbnailUrl", it.thumbnailUrl).put("attachmentName", it.attachmentName)) }
+        write("$id:cache", JSONObject().put("webVersion", 2).put("folder", folder).put("rows", rows).toString())
         if (folder == "INBOX" && state(id)?.accountUid != account.webUid) {
             setState(id, MailRules.nextState(account.webUid, page.messages, null))
         }
@@ -125,11 +126,12 @@ class MailStorage(context: Context) {
     fun cached(id: String, folder: String): MailPage? {
         try {
             val json = JSONObject(read("$id:cache") ?: return null)
-            if (json.optInt("webVersion") != 1 || json.getString("folder") != folder) return null
+            if (json.optInt("webVersion") != 2 || json.getString("folder") != folder) return null
             val rows = json.getJSONArray("rows")
             return MailPage((0 until rows.length()).map { rows.getJSONObject(it).let { row ->
                 MailSummary(MailRef(row.getString("fid"), row.getString("mid")), row.getString("from"), row.getString("subject"),
-                    row.getLong("date"), row.getBoolean("unread"), row.getBoolean("important"), row.getBoolean("attachment"), row.optString("snippet"), row.optInt("count", 1))
+                    row.getLong("date"), row.getBoolean("unread"), row.getBoolean("important"), row.getBoolean("attachment"), row.optString("snippet"), row.optInt("count", 1),
+                    row.optString("senderEmail"), row.optString("avatarUrl"), row.optString("avatarText"), row.optString("avatarColor"), row.optString("thumbnailUrl"), row.optString("attachmentName"))
             } }, false)
         } catch (_: java.security.GeneralSecurityException) {
             // A damaged optional cache must not invalidate a verified account.
