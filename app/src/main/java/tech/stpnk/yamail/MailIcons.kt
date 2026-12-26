@@ -9,7 +9,7 @@ import android.graphics.RectF
 import android.graphics.drawable.Drawable
 
 enum class MailIcon { MENU, SEARCH, COMPOSE, CALENDAR, BACK, CLOSE, MORE, REFRESH, INBOX, NEWS, SOCIAL,
-    ATTACHMENT, SENT, TRASH, SPAM, DRAFT, IMPORTANT, UNREAD, SETTINGS, LOGOUT, ADD, CHEVRON, FOLDER, INFO }
+    ATTACHMENT, SENT, TRASH, SPAM, DRAFT, IMPORTANT, UNREAD, SETTINGS, LOGOUT, ADD, CHEVRON, FOLDER, INFO, CHECK, ARCHIVE, ALL_INBOXES, REPLY, FORWARD, TAG, PRINT }
 
 class MailIconDrawable(private val icon: MailIcon, private val color: Int, private val filled: Boolean = false) : Drawable() {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1.8f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
@@ -32,6 +32,15 @@ class MailIconDrawable(private val icon: MailIcon, private val color: Int, priva
                 if (icon == MailIcon.COMPOSE) line(canvas, 11f, 4f, 3f, 4f, 3f, 21f, 20f, 21f, 20f, 13f)
             }
             MailIcon.CALENDAR -> { canvas.drawRoundRect(RectF(3f, 5f, 21f, 22f), 1f, 1f, paint); line(canvas, 3f, 10f, 21f, 10f); line(canvas, 7f, 2f, 7f, 7f); line(canvas, 17f, 2f, 17f, 7f) }
+            MailIcon.CHECK -> line(canvas, 4f, 12f, 9f, 17f, 21f, 5f)
+            MailIcon.ARCHIVE, MailIcon.ALL_INBOXES -> {
+                canvas.drawRoundRect(RectF(3f, 4f, 21f, 9f), 1f, 1f, paint)
+                line(canvas, 5f, 9f, 5f, 21f, 19f, 21f, 19f, 9f); line(canvas, 10f, 13f, 14f, 13f)
+            }
+            MailIcon.REPLY -> { line(canvas, 10f, 3f, 2f, 11f, 10f, 19f, 10f, 13f); canvas.drawPath(Path().apply { moveTo(10f, 7f); cubicTo(19f, 7f, 22f, 12f, 22f, 20f); cubicTo(18f, 14f, 15f, 13f, 10f, 13f) }, paint) }
+            MailIcon.FORWARD -> { line(canvas, 14f, 3f, 22f, 11f, 14f, 19f, 14f, 13f); canvas.drawPath(Path().apply { moveTo(14f, 7f); cubicTo(5f, 7f, 2f, 12f, 2f, 20f); cubicTo(6f, 14f, 9f, 13f, 14f, 13f) }, paint) }
+            MailIcon.TAG -> { canvas.drawPath(Path().apply { moveTo(3f, 5f); lineTo(16f, 5f); lineTo(22f, 12f); lineTo(16f, 19f); lineTo(3f, 19f); close() }, paint); canvas.drawCircle(15f, 12f, 1.5f, paint) }
+            MailIcon.PRINT -> { canvas.drawRoundRect(RectF(2f, 8f, 22f, 19f), 1f, 1f, paint); canvas.drawRect(6f, 2f, 18f, 8f, paint); canvas.drawRect(6f, 14f, 18f, 23f, paint) }
             MailIcon.BACK -> line(canvas, 15f, 3f, 6f, 12f, 15f, 21f)
             MailIcon.CLOSE -> { line(canvas, 5f, 5f, 19f, 19f); line(canvas, 19f, 5f, 5f, 19f) }
             MailIcon.MORE -> { paint.style = Paint.Style.FILL; for (y in listOf(5f, 12f, 19f)) canvas.drawCircle(12f, y, 1.5f, paint) }

@@ -30,7 +30,7 @@ import android.text.style.ImageSpan
 import android.text.TextUtils
 import java.util.Calendar
 import java.io.IOException
-import java.util.Locale
+import java.time.LocalDate
 import java.util.concurrent.Executors
 
 open class MainActivity : ComponentActivity() {
@@ -45,6 +45,15 @@ open class MainActivity : ComponentActivity() {
     private var query = ""
     private var filter = ""
     private var page = MailPage(emptyList(), false)
+    private var unified = false
+    private var feed: MailFeed? = null
+    private var loadingPage = false
+    private var pageFailed = false
+    private var mutating = false
+    private val selectedMessages = linkedSetOf<MailRef>()
+    private lateinit var inboxHeader: LinearLayout
+    private lateinit var listContent: LinearLayout
+    private lateinit var listScroll: MailScrollView
     private var generation = 0
     private var screen = "login"
     private var demo = false
@@ -95,6 +104,7 @@ open class MainActivity : ComponentActivity() {
             val accounts = availableAccounts()
             account = accounts.find { it.id == storage.activeId } ?: accounts.firstOrNull()
             folder = state?.getString("folder") ?: "INBOX"
+            unified = state?.getBoolean("unified") == true && accounts.count { it.hasWebSession } > 1
             if (account?.hasWebSession != true) login()
             else if (state?.getString("screen") == "compose") compose(storage.draft(account!!.id)) else inbox()
             if (account?.hasWebSession == true && intent.hasExtra("mid")) openNotification(intent)
@@ -116,7 +126,7 @@ open class MainActivity : ComponentActivity() {
         }
     }
     override fun onSaveInstanceState(outState: Bundle) {
-        saveEditor(); outState.putString("screen", screen); outState.putString("folder", folder)
+        saveEditor(); outState.putString("screen", screen); outState.putString("folder", folder); outState.putBoolean("unified", unified)
         super.onSaveInstanceState(outState)
     }
     override fun onPause() { saveEditor(); super.onPause() }
@@ -162,7 +172,7 @@ open class MainActivity : ComponentActivity() {
         isFillViewport = true; addView(content); column.addView(this, LinearLayout.LayoutParams(-1, 0, 1f))
     }
     private fun base(name: String) {
-        generation++
+        generation++; loadingPage = false; mutating = false
         editor = null; editorAccount = null
         web?.destroy(); web = null
         screen = name
@@ -181,13 +191,13 @@ open class MainActivity : ComponentActivity() {
         }
         setContentView(frame); frame.requestApplyInsets()
     }
-    private fun toolbar(title: String, back: Boolean = false, actions: List<Triple<String, MailIcon, () -> Unit>> = emptyList()) {
+    private fun toolbar(title: String, back: Boolean = false, actions: List<Triple<String, MailIcon, () -> Unit>> = emptyList(), target: LinearLayout = column) {
         val bar = row().apply { setBackgroundColor(this@MainActivity.background) }
         bar.addView(actionIcon(if (back) "Назад" else "Открыть меню", if (back) MailIcon.BACK else MailIcon.MENU) { if (back) goBack() else drawer() })
         bar.addView(text(title, 18f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), 0, 0, 0) }, LinearLayout.LayoutParams(0, dp(48), 1f))
         actions.forEach { (name, icon, click) -> bar.addView(actionIcon(name, icon, action = click)) }
-        column.addView(bar)
-        column.addView(View(this).apply { setBackgroundColor(Color.rgb(48, 48, 50)) }, LinearLayout.LayoutParams(-1, dp(1)))
+        target.addView(bar)
+        target.addView(View(this).apply { setBackgroundColor(Color.rgb(48, 48, 50)) }, LinearLayout.LayoutParams(-1, dp(1)))
     }
     private fun notice(text: String) { AlertDialog.Builder(this).setMessage(text).setPositiveButton("Понятно", null).show() }
     private fun fail(error: Exception): String = when (error) {
@@ -212,7 +222,7 @@ open class MainActivity : ComponentActivity() {
     }
 
     private fun login(message: String = "") {
-        demo = false
+        demo = false; unified = false; selectedMessages.clear()
         base("login")
         val content = vertical().apply { setPadding(dp(12), dp(24), dp(12), dp(24)) }
         content.addView(label("Я.Почта Lite", 28f, bold = true))
@@ -231,19 +241,42 @@ open class MainActivity : ComponentActivity() {
 
     private fun openAccount(connected: MailAccount) {
         account = connected; folders = emptyList(); page = MailPage(emptyList(), false)
-        folder = "INBOX"; query = ""; filter = ""; demo = false
+        folder = "INBOX"; query = ""; filter = ""; demo = false; unified = false; selectedMessages.clear()
         inbox()
         try { MailSyncJob.schedule(this) }
         catch (_: IllegalStateException) { notice("Аккаунт подключён. Не удалось запланировать фоновую проверку почты; включите её в настройках позднее.") }
     }
 
+    private fun inboxTitle(): String = if (unified) "Все входящие" else when (filter) {
+        "unread" -> "Непрочитанные"; "important" -> "Важные"; "news" -> "Рассылки"; "social" -> "Социальные сети"; "attachments" -> "С вложениями"
+        else -> if (folder == "INBOX") "Входящие" else folders.find { it.name == folder }?.label ?: "Входящие"
+    }
+    private fun inboxToolbar() {
+        inboxHeader.removeAllViews()
+        if (selectedMessages.isEmpty()) toolbar(inboxTitle(), actions = listOf(
+            Triple("Поиск по дате", MailIcon.CALENDAR) { dateSearch() }, Triple("Поиск", MailIcon.SEARCH) { search() },
+            Triple("Написать", MailIcon.COMPOSE) { if (demo) compose() else compose(storage.draft(account!!.id)) }), target = inboxHeader)
+        else {
+            toolbar(selectedMessages.size.toString(), true, listOf(
+                Triple("Удалить", MailIcon.TRASH) { moveMessages(selectedMessages.toList(), "trash") },
+                Triple("Это спам", MailIcon.SPAM) { spamMessages(selectedMessages.toList()) },
+                Triple("В архив", MailIcon.ARCHIVE) { moveMessages(selectedMessages.toList(), "archive") },
+                Triple("Прочитано", MailIcon.UNREAD) { flagMessages(selectedMessages.toList(), MailFlag.READ, true) },
+                Triple("Ещё", MailIcon.MORE) { selectionActions() }), target = inboxHeader)
+            inboxHeader.getChildAt(0).setBackgroundColor(Color.rgb(27, 28, 38))
+        }
+    }
     private fun inbox(load: Boolean = true) {
+        if (load) { selectedMessages.clear(); feed = null; pageFailed = false }
         base("inbox")
-        val title = when (filter) { "unread" -> "Непрочитанные"; "important" -> "Важные"; "news" -> "Рассылки"; "social" -> "Социальные сети"; "attachments" -> "С вложениями"; else -> if (folder == "INBOX") "Входящие" else folders.find { it.name == folder }?.label ?: "Входящие" }
-        toolbar(title, actions = listOf(Triple("Поиск по дате", MailIcon.CALENDAR) { dateSearch() }, Triple("Поиск", MailIcon.SEARCH) { search() }, Triple("Написать", MailIcon.COMPOSE) { if (demo) compose() else compose(storage.draft(account!!.id)) }))
-        status = statusLabel(if (demo) "Предпросмотр · вымышленные письма" else "")
-        column.addView(status)
+        inboxHeader = vertical(); column.addView(inboxHeader); inboxToolbar()
+        status = statusLabel(if (demo) "Предпросмотр · вымышленные письма" else ""); column.addView(status)
         if (query.isNotBlank()) column.addView(button("Поиск: $query  ×") { query = ""; inbox() })
+        listContent = vertical()
+        listScroll = MailScrollView(this, { if (!mutating && !loadingPage) inbox() }, { loadNextPage() }).apply {
+            isFillViewport = true; addView(listContent)
+        }
+        column.addView(listScroll, LinearLayout.LayoutParams(-1, 0, 1f))
         if (demo) {
             val now = System.currentTimeMillis()
             page = MailPage(listOf(
@@ -254,29 +287,54 @@ open class MainActivity : ComponentActivity() {
                 MailSummary(MailRef("INBOX", "demo-5"), "Рабочая группа", "План на следующий месяц", now - 70 * 86_400_000L, false, false, false, "Пожалуйста, посмотрите обновлённый план работы.")), false)
             renderMessages(); return
         }
-        val selected = account ?: run { login(); return }
-        if (load) {
-            if (query.isBlank() && filter.isBlank()) storage.cached(selected.id, folder)?.let { page = it; renderMessages(); status.text = "Сохранённый список · обновление…" }
-            val loading = label("Загрузка писем…", color = secondary)
-            if (column.childCount < if (query.isBlank()) 4 else 5) column.addView(loading)
-            val target = folder; val search = query; val currentFilter = filter
-            task({
-                val repository = repository(selected)
-                val items = repository.folders()
-                val result = repository.messages(target, query = search, unread = currentFilter == "unread", important = currentFilter == "important", category = currentFilter.takeIf { it == "news" || it == "social" }.orEmpty(), attachments = currentFilter == "attachments")
-                items to result
-            }, { (items, result) ->
-                folders = items; page = result; inbox(false)
-                if (search.isBlank() && currentFilter.isBlank()) task({ storage.cache(selected, target, result) }, {}, {
-                    status.text = "Письма загружены. Не удалось сохранить локальную копию на устройстве."
-                })
-            }, { error ->
-                column.removeView(loading)
-                status.text = fail(error)
-                if (error is WebSessionRequiredException) column.addView(button("Повторить вход") { login() })
-                column.addView(button("Повторить") { inbox() })
+        val currentAccount = account ?: run { login(); return }
+        if (!load) { renderMessages(); return }
+        page = MailPage(emptyList(), false)
+        if (!unified && query.isBlank() && filter.isBlank()) storage.cached(currentAccount.id, folder)?.let { cached ->
+            page = cached.copy(messages = cached.messages.map { it.copy(ref = it.ref.copy(accountId = currentAccount.id)) })
+            renderMessages()
+        }
+        status.text = "Загрузка писем…"; loadingPage = true
+        val target = folder; val search = query; val currentFilter = filter; val combined = unified
+        val sources = if (combined) availableAccounts().filter { it.hasWebSession } else listOf(currentAccount)
+        val nextFeed = MailFeed(sources) { owner, offset -> repository(owner).messages(if (combined) "INBOX" else target, offset, search,
+            currentFilter == "unread", currentFilter == "important", currentFilter.takeIf { it == "news" || it == "social" }.orEmpty(), currentFilter == "attachments") }
+        feed = nextFeed
+        task({ (if (combined) folders else repository(currentAccount).folders()) to nextFeed.next() }, { (items, result) ->
+            folders = items; page = result; loadingPage = false; showFeedStatus(nextFeed); renderMessages()
+            if (!combined && search.isBlank() && currentFilter.isBlank()) task({ storage.cache(currentAccount, target, result) }, {}, {
+                status.text = "Письма загружены. Не удалось сохранить локальную копию на устройстве."
             })
-        } else renderMessages()
+        }, { error ->
+            loadingPage = false; pageFailed = true; status.text = fail(error)
+            if (error is WebSessionRequiredException) listContent.addView(button("Повторить вход") { login() })
+            listContent.addView(button("Повторить") { inbox() })
+        })
+    }
+    private fun showFeedStatus(source: MailFeed) {
+        status.text = source.failures.joinToString("\n") { (owner, error) -> "${owner.email}: ${fail(error)}" }
+    }
+    private fun loadNextPage() {
+        val source = feed ?: return
+        if (screen != "inbox" || loadingPage || pageFailed || mutating || !page.hasMore) return
+        loadingPage = true; status.text = "Загрузка…"
+        task({ source.next() }, { next ->
+            loadingPage = false; page = next.copy(messages = (page.messages + next.messages).distinctBy { it.ref })
+            showFeedStatus(source); renderMessages()
+        }, { error ->
+            loadingPage = false; pageFailed = true; status.text = fail(error)
+            listContent.addView(button("Повторить подгрузку") { pageFailed = false; loadNextPage() })
+        })
+    }
+    private fun toggleSelection(ref: MailRef) {
+        if (mutating) return
+        if (!selectedMessages.add(ref)) selectedMessages.remove(ref)
+        inboxToolbar(); renderMessages()
+    }
+    private fun emptyView(message: String): View = vertical().apply {
+        gravity = Gravity.CENTER
+        addView(ImageView(this@MainActivity).apply { setImageDrawable(MailEmptyDrawable()); contentDescription = message }, LinearLayout.LayoutParams(dp(128), dp(128)))
+        addView(text(message, 14f, Color.rgb(88, 88, 94)).apply { gravity = Gravity.CENTER; setPadding(dp(16), dp(12), dp(16), 0) })
     }
 
     private fun avatar(message: MailSummary, size: Int = 40): FrameLayout {
@@ -290,8 +348,8 @@ open class MainActivity : ComponentActivity() {
     }
 
     private fun renderMessages() {
-        while (column.childCount > (if (query.isBlank()) 3 else 4)) column.removeViewAt(column.childCount - 1)
-        val list = vertical()
+        val scrollY = listScroll.scrollY
+        val list = listContent; list.removeAllViews()
         var lastGroup = ""
         for (message in page.messages) {
             val group = MailPresentation.group(message.date)
@@ -301,10 +359,13 @@ open class MainActivity : ComponentActivity() {
             }
             val line = row().apply {
                 gravity = Gravity.TOP; minimumHeight = dp(84); setPadding(dp(12), dp(12), dp(12), dp(12))
-                if (message.important) setBackgroundColor(Color.rgb(53, 40, 37))
+                setBackgroundColor(if (message.ref in selectedMessages) Color.rgb(47, 45, 75) else if (message.important) Color.rgb(53, 40, 37) else this@MainActivity.background)
             }
             val left = vertical().apply { gravity = Gravity.CENTER_HORIZONTAL }
-            left.addView(avatar(message), LinearLayout.LayoutParams(dp(40), dp(40)))
+            left.addView(if (message.ref in selectedMessages) ImageView(this).apply {
+                setImageDrawable(MailIconDrawable(MailIcon.CHECK, Color.WHITE)); setPadding(dp(9), dp(9), dp(9), dp(9)); background = shape(Color.rgb(255, 151, 110), 20)
+                contentDescription = "Выбрано"
+            } else avatar(message), LinearLayout.LayoutParams(dp(40), dp(40)))
             left.addView(View(this).apply {
                 background = shape(if (message.unread) Color.rgb(16, 16, 16) else Color.TRANSPARENT, 5).apply { if (!message.unread) setStroke(dp(1), Color.rgb(41, 41, 43)) }
                 contentDescription = if (message.unread) "Непрочитанное письмо" else "Прочитанное письмо"
@@ -337,20 +398,23 @@ open class MainActivity : ComponentActivity() {
             }
             line.addView(details, LinearLayout.LayoutParams(0, -2, 1f))
             line.tag = message.ref
-            line.setOnClickListener { openMessage(message.ref) }
-            line.setOnLongClickListener { if (!demo) messageActions(message) else notice("Это вымышленное письмо для просмотра интерфейса"); true }
-            list.addView(line)
+            line.setOnClickListener { if (selectedMessages.isNotEmpty()) toggleSelection(message.ref) else openMessage(message.ref) }
+            line.setOnLongClickListener { toggleSelection(message.ref); true }
+            val read = swipeAction(if (message.unread) "Прочитано" else "Не прочитано", MailIcon.CHECK, Color.rgb(47, 49, 77)) { flagMessages(listOf(message.ref), MailFlag.READ, message.unread) }
+            val actions = row().apply {
+                addView(swipeAction("Ещё", MailIcon.MORE, Color.rgb(47, 49, 77)) { messageActions(message) }, LinearLayout.LayoutParams(dp(64), -1))
+                addView(swipeAction("В архив", MailIcon.ARCHIVE, Color.rgb(82, 57, 48)) { moveMessages(listOf(message.ref), "archive") }, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(3) })
+            }
+            list.addView(MailSwipeRow(this, line, read, actions, { selectedMessages.isEmpty() && !mutating }, { flagMessages(listOf(message.ref), MailFlag.READ, true) }))
         }
-        if (page.messages.isEmpty()) list.addView(label("Здесь пока нет писем", 18f, secondary))
-        if (page.hasMore && !demo) list.addView(button("Загрузить ещё") {
-            val selected = account!!; val count = page.nextOffset
-            status.text = "Загрузка…"
-            task({ repository(selected).messages(folder, count, query, filter == "unread", filter == "important", filter.takeIf { it == "news" || it == "social" }.orEmpty(), filter == "attachments") }, { next ->
-                page = next.copy(messages = (page.messages + next.messages).distinctBy { it.ref.mid }); inbox(false)
-            })
-        })
-        if (!demo) list.addView(button("Обновить") { inbox() })
-        fillScroll(list)
+        if (page.messages.isEmpty()) list.addView(emptyView(if (query.isBlank()) "В папке нет писем" else "Ничего не найдено"), LinearLayout.LayoutParams(-1, -1))
+        listScroll.post { listScroll.scrollTo(0, scrollY); listScroll.checkEnd() }
+    }
+    private fun swipeAction(name: String, icon: MailIcon, color: Int, click: () -> Unit) = vertical().apply {
+        gravity = Gravity.CENTER; background = shape(color, 12); contentDescription = name
+        addView(ImageView(this@MainActivity).apply { setImageDrawable(MailIconDrawable(icon, Color.rgb(235, 235, 238))) }, LinearLayout.LayoutParams(dp(24), dp(24)))
+        addView(text(name, 12f).apply { gravity = Gravity.CENTER; setPadding(dp(4), dp(5), dp(4), 0) })
+        setOnClickListener { click() }
     }
 
     private fun drawer() {
@@ -386,8 +450,12 @@ open class MainActivity : ComponentActivity() {
             if (expand != null) entry.addView(actionIcon("Вложенные папки: $title", MailIcon.CHEVRON, Color.rgb(177, 183, 197), expand).apply { setPadding(dp(7), dp(7), dp(7), dp(7)) }, LinearLayout.LayoutParams(dp(32), dp(32)))
             menu.addView(entry, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = dp(8); rightMargin = dp(8) })
         }
-        fun view(filterName: String) { folder = "INBOX"; filter = filterName; query = ""; inbox() }
-        item("Входящие", MailIcon.INBOX, folder == "INBOX" && filter.isBlank(), true) { view("") }
+        fun view(filterName: String) { unified = false; folder = "INBOX"; filter = filterName; query = ""; inbox() }
+        if (!demo && availableAccounts().count { it.hasWebSession } > 1) {
+            item("Все входящие", MailIcon.ALL_INBOXES, unified) { unified = true; folder = "INBOX"; filter = ""; query = ""; inbox() }
+            menu.addView(View(this).apply { setBackgroundColor(Color.rgb(80, 87, 105)) }, LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+        }
+        item("Входящие", MailIcon.INBOX, !unified && folder == "INBOX" && filter.isBlank(), true) { view("") }
         item("Рассылки", MailIcon.NEWS, filter == "news", true) { view("news") }
         item("Социальные сети", MailIcon.SOCIAL, filter == "social", true) { view("social") }
         item("С вложениями", MailIcon.ATTACHMENT, filter == "attachments", true) { view("attachments") }
@@ -404,7 +472,7 @@ open class MainActivity : ComponentActivity() {
                 if (!expandedFolders.add(entry.name)) expandedFolders.remove(entry.name)
                 frame.removeView(overlay); drawer()
             } }
-            item(entry.label, icon, folder == entry.name && filter.isBlank(), unread = entry.unread, indent = indent, expand = expand) { folder = entry.name; filter = ""; query = ""; inbox() }
+            item(entry.label, icon, folder == entry.name && filter.isBlank(), unread = entry.unread, indent = indent, expand = expand) { unified = false; folder = entry.name; filter = ""; query = ""; inbox() }
             if (entry.name in expandedFolders) children.forEach { folderItem(it, indent + 1) }
         }
         items.filter { it.parent.isBlank() || items.none { parent -> parent.name == it.parent } }
@@ -424,40 +492,86 @@ open class MainActivity : ComponentActivity() {
     }
 
     private fun mailingSenders() {
-        val preview = page.messages
         base("mailings"); toolbar("Управление рассылками", true)
         status = statusLabel(); column.addView(status)
-        val content = vertical()
-        content.addView(label("Выберите отправителя, чтобы посмотреть его письма", 13f, secondary))
-        fun show(messages: List<MailSummary>) {
-            messages.distinctBy { it.senderEmail.ifBlank { it.from } }.forEach { sender ->
-                content.addView(button(sender.from) {
-                    folder = "INBOX"; filter = "news"
-                    query = if (sender.senderEmail.isBlank()) sender.from else "from:\"${sender.senderEmail.replace("\"", "")}\""
-                    inbox()
-                })
+        val content = vertical().apply { setPadding(dp(8), dp(6), dp(8), dp(12)) }; fillScroll(content)
+        fun show(catalog: MailSubscriptions) {
+            for ((hidden, title) in listOf(false to "Получаете", true to "Отключённые")) {
+                val items = catalog.items.filter { it.hidden == hidden }
+                if (items.isEmpty()) continue
+                content.addView(label(title, 14f, secondary).apply { setPadding(dp(4), dp(14), dp(4), dp(8)) })
+                items.forEach { item ->
+                    content.addView(row().apply {
+                        background = shape(Color.rgb(35, 35, 39), 8); minimumHeight = dp(64); setPadding(dp(12), dp(10), dp(12), dp(10))
+                        addView(avatar(item.portrait(), 36), LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(12) })
+                        addView(vertical().apply {
+                            addView(text(item.name, 14f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                            addView(text(item.email, 12f, secondary).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0) })
+                        }, LinearLayout.LayoutParams(0, -2, 1f))
+                        contentDescription = "Рассылка: ${item.name}"; setOnClickListener { subscriptionDetails(item, catalog) }
+                    }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(3) })
+                }
             }
-            if (messages.isEmpty()) content.addView(label("Рассылок пока нет", color = secondary))
+            if (catalog.items.isEmpty()) content.addView(emptyView("Рассылок пока нет"), LinearLayout.LayoutParams(-1, dp(320)))
         }
-        if (demo) show(preview) else {
-            status.text = "Загрузка рассылок…"
-            task({ repository(account!!).messages("INBOX", category = "news") }, { result -> status.text = ""; show(result.messages) }, { error -> status.text = fail(error) })
+        if (demo) show(MailSubscriptions(listOf(MailSubscription("letters@example.invalid", "Новости проекта", false)), false))
+        else {
+            val selected = account!!; status.text = "Загрузка рассылок…"
+            task({ repository(selected).subscriptions() }, { catalog -> status.text = ""; show(catalog) }, { error ->
+                status.text = fail(error); content.addView(button("Повторить") { mailingSenders() })
+            })
         }
-        fillScroll(content)
+    }
+    private fun subscriptionDetails(item: MailSubscription, catalog: MailSubscriptions) {
+        val selected = account
+        base("mailing-detail"); toolbar(item.name, true)
+        status = statusLabel(); column.addView(status)
+        val content = vertical()
+        val header = vertical().apply { setPadding(dp(20), dp(18), dp(20), dp(18)); setBackgroundColor(Color.rgb(45, 55, 70)); gravity = Gravity.CENTER_HORIZONTAL }
+        header.addView(avatar(item.portrait(), 56), LinearLayout.LayoutParams(dp(56), dp(56)))
+        header.addView(label(item.name, 18f, bold = true)); header.addView(text(item.email, 13f, secondary))
+        header.addView(button(if (item.hidden) "Включить рассылку" else "Отключить рассылку") {
+            if (demo) { notice("Изменения недоступны в предпросмотре"); return@button }
+            val moveExisting = CheckBox(this).apply { text = if (item.hidden) "Вернуть существующие письма во Входящие" else "Перенести существующие письма в Удалённые"; isChecked = false; setTextColor(Color.WHITE) }
+            AlertDialog.Builder(this).setTitle(if (item.hidden) "Включить рассылку?" else "Отключить рассылку?")
+                .setMessage(if (item.hidden) "Новые письма будут снова поступать во Входящие." else "Новые письма этого отправителя будут автоматически попадать в Удалённые. Настройка действует в Яндекс Почте.")
+                .setView(moveExisting).setNegativeButton("Отмена", null).setPositiveButton("Подтвердить") { _, _ ->
+                    if (mutating) return@setPositiveButton
+                    mutating = true; status.text = "Сохранение настройки…"
+                    task({ repository(selected!!).setSubscription(item, !item.hidden, moveExisting.isChecked, catalog.optinEnabled) }, { refreshed ->
+                        mutating = false
+                        subscriptionDetails(refreshed.items.first { it.email.equals(item.email, true) }, refreshed)
+                        Toast.makeText(this, "Настройка рассылки сохранена", Toast.LENGTH_SHORT).show()
+                    }, { error -> mutating = false; status.text = fail(error) })
+                }.show()
+        }, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(18) })
+        content.addView(header)
+        content.addView(label("Недавние письма", 13f, secondary))
+        val letters = vertical(); content.addView(letters); fillScroll(content)
+        fun show(result: MailPage) {
+            if (result.messages.isEmpty()) letters.addView(emptyView("В папке нет писем"), LinearLayout.LayoutParams(-1, dp(260)))
+            result.messages.forEach { message -> letters.addView(vertical().apply {
+                setPadding(dp(16), dp(14), dp(16), dp(14)); background = shape(Color.rgb(22, 22, 24), 4)
+                addView(text(message.from, 14f, bold = message.unread)); addView(text(message.subject, 14f).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, dp(6)) })
+                addView(text(message.snippet, 13f, secondary).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+                setOnClickListener { openMessage(message.ref.copy(accountId = selected?.id.orEmpty())) }
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(3) }) }
+        }
+        if (demo) show(MailPage(emptyList(), false)) else task({ repository(selected!!).messages("INBOX", query = "from:\"${item.email.replace("\"", "")}\"") }, { show(it) }, { error -> status.text = fail(error) })
     }
 
     private fun dateSearch() {
         val now = Calendar.getInstance()
-        DatePickerDialog(this, { _, year, month, day -> query = String.format(Locale.ROOT, "date:%04d-%02d-%02d", year, month + 1, day); inbox() }, now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH)).show()
+        DatePickerDialog(this, { _, year, month, day -> query = MailPresentation.dayQuery(LocalDate.of(year, month + 1, day)); inbox() }, now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH)).show()
     }
 
     private fun accountPicker() {
         if (demo) { login(); return }
-        val accounts = storage.accounts()
+        val accounts = availableAccounts()
         val names = accounts.map { it.email }.toTypedArray() + "Добавить аккаунт"
         AlertDialog.Builder(this).setTitle("Аккаунты").setItems(names) { _, position ->
             if (position == accounts.size) login() else if (!accounts[position].hasWebSession) login("Для этого аккаунта нужно войти через веб-почту") else {
-                account = accounts[position]; storage.activeId = account!!.id; folder = "INBOX"; query = ""; filter = ""; folders = emptyList(); page = MailPage(emptyList(), false); inbox()
+                unified = false; selectedMessages.clear(); account = accounts[position]; storage.activeId = account!!.id; folder = "INBOX"; query = ""; filter = ""; folders = emptyList(); page = MailPage(emptyList(), false); inbox()
             }
         }.setNegativeButton("Закрыть", null).show()
     }
@@ -470,10 +584,10 @@ open class MainActivity : ComponentActivity() {
             val summary = page.messages.find { it.ref == ref }!!
             reader(MailBody(summary, "Демонстрационный получатель", "", "Это вымышленное письмо. Здесь появится текст вашей почты после подключения аккаунта.", null, emptyList(), "")); return
         }
-        val selected = account!!
+        val selected = owner(ref)
         base("loading"); toolbar("Письмо", true); column.addView(label("Загрузка письма…", color = secondary))
         task({ repository(selected).body(ref) }, { body ->
-            reader(body)
+            reader(body.copy(summary = body.summary.copy(ref = body.summary.ref.copy(accountId = selected.id))))
             if (body.summary.unread) {
                 task({ repository(selected).flag(ref, MailFlag.READ, true) }, {
                     getSystemService(NotificationManager::class.java).cancel(selected.id + ":" + ref.folder, ref.mid.hashCode())
@@ -484,6 +598,7 @@ open class MainActivity : ComponentActivity() {
     private fun reader(body: MailBody) {
         base("reader")
         toolbar("Письмо", true, listOf(Triple("Действия", MailIcon.MORE) { if (!demo) messageActions(body.summary) }))
+        status = statusLabel(); column.addView(status)
         val content = vertical()
         content.addView(label(body.summary.subject, 23f, bold = true))
         content.addView(label(body.summary.from, 18f, bold = true))
@@ -512,13 +627,14 @@ open class MainActivity : ComponentActivity() {
         body.attachments.forEach { attachment -> content.addView(button("↓  ${attachment.name}") { download(body.summary.ref, attachment) }) }
         content.addView(button("Ответить") { prepareReply(body, false) })
         content.addView(button("Ответить всем") { prepareReply(body, true) })
-        content.addView(button("Переслать") { compose(ComposeDraft(subject = "Fwd: ${body.summary.subject}", body = "\n\n— Пересылаемое письмо —\n${body.text}")) })
+        content.addView(button("Переслать") { forward(body) })
         fillScroll(content)
     }
 
     private fun prepareReply(body: MailBody, all: Boolean) {
         if (demo) { compose(ComposeDraft(subject = "Re: ${body.summary.subject}")); return }
-        val selected = account!!
+        val selected = owner(body.summary.ref)
+        account = selected; storage.activeId = selected.id
         task({
             val raw = repository(selected).replyAddresses(body.summary.ref, all)
             ComposeDraft(to = raw.first, cc = raw.second, subject = if (body.summary.subject.startsWith("Re:", true)) body.summary.subject else "Re: ${body.summary.subject}",
@@ -526,22 +642,115 @@ open class MainActivity : ComponentActivity() {
         }, { compose(it) })
     }
 
-    private fun messageActions(summary: MailSummary) {
-        val selected = account ?: return
-        AlertDialog.Builder(this).setTitle("Действия с письмом").setItems(arrayOf(
-            if (summary.unread) "Пометить прочитанным" else "Пометить непрочитанным",
-            if (summary.important) "Убрать из важных" else "Отметить важным", "Переместить в папку")) { _, position ->
-            when (position) {
-                0 -> task({ repository(selected).flag(summary.ref, MailFlag.READ, summary.unread) }, { inbox() })
-                1 -> task({ repository(selected).flag(summary.ref, MailFlag.IMPORTANT, !summary.important) }, { inbox() })
-                2 -> {
-                    val targets = folders.filterNot { it.name == summary.ref.folder }
-                    AlertDialog.Builder(this).setTitle("Переместить в папку").setItems(targets.map { it.label }.toTypedArray()) { _, index ->
-                        task({ repository(selected).move(summary.ref, targets[index].name) }, { inbox() })
-                    }.setNegativeButton("Отмена", null).show()
-                }
+    private fun owner(ref: MailRef): MailAccount = (if (ref.accountId.isBlank()) account else availableAccounts().find { it.id == ref.accountId })
+        ?: throw IllegalStateException("Аккаунт письма недоступен")
+    private data class MessageChanges(val completed: List<MailRef>, val errors: List<String>)
+    private fun changeMessages(refs: List<MailRef>, work: (MailRepository, List<MailRef>) -> Unit, update: (MailSummary) -> MailSummary?) {
+        if (mutating || refs.isEmpty()) return
+        if (demo) { notice("Изменения недоступны в предпросмотре"); return }
+        val groups = refs.groupBy { owner(it) }
+        mutating = true; status.text = "Выполняется…"
+        task({
+            val completed = mutableListOf<MailRef>(); val errors = mutableListOf<String>()
+            for ((owner, items) in groups) {
+                try { work(repository(owner), items); completed.addAll(items) }
+                catch (error: Exception) { errors.add("${owner.email}: ${fail(error)}") }
             }
-        }.setNegativeButton("Закрыть", null).show()
+            MessageChanges(completed, errors)
+        }, { result ->
+            mutating = false
+            val removed = page.messages.filter { it.ref in result.completed && update(it) == null }.map { it.ref }
+            feed?.removed(removed)
+            page = page.copy(messages = page.messages.mapNotNull { if (it.ref in result.completed) update(it) else it })
+            selectedMessages.removeAll(result.completed.toSet())
+            if (screen == "inbox") { inboxToolbar(); renderMessages() } else if (result.completed.isNotEmpty()) inbox(false)
+            status.text = result.errors.joinToString("\n")
+        }, { error -> mutating = false; status.text = fail(error) })
+    }
+    private fun flagMessages(refs: List<MailRef>, flag: MailFlag, value: Boolean) = changeMessages(refs,
+        { repository, items -> repository.flag(items, flag, value) }, {
+            if ((flag == MailFlag.READ && filter == "unread" && value) || (flag == MailFlag.IMPORTANT && filter == "important" && !value)) null
+            else if (flag == MailFlag.READ) it.copy(unread = !value) else it.copy(important = value)
+        })
+    private fun moveMessages(refs: List<MailRef>, symbol: String) = changeMessages(refs, { repository, items -> repository.moveTo(items, symbol) }, { null })
+    private fun spamMessages(refs: List<MailRef>) = changeMessages(refs, { repository, items -> repository.spam(items) }, { null })
+    private fun chooseFolder(refs: List<MailRef>) {
+        if (demo || refs.isEmpty()) return
+        val owners = refs.map { owner(it) }.distinctBy { it.id }
+        if (owners.size > 1) { notice("Для переноса в пользовательскую папку выберите письма одного аккаунта"); return }
+        task({ repository(owners.single()).folders() }, { targets ->
+            AlertDialog.Builder(this).setTitle("В папку").setItems(targets.map { it.label }.toTypedArray()) { _, index ->
+                changeMessages(refs, { repository, items -> repository.move(items, targets[index].name) }, { null })
+            }.setNegativeButton("Отмена", null).show()
+        })
+    }
+    private fun chooseLabel(refs: List<MailRef>) {
+        if (demo || refs.isEmpty()) return
+        val owners = refs.map { owner(it) }.distinctBy { it.id }
+        if (owners.size > 1) { notice("Для метки выберите письма одного аккаунта"); return }
+        task({ repository(owners.single()).labels() }, { labels ->
+            if (labels.isEmpty()) { notice("В аккаунте пока нет пользовательских меток"); return@task }
+            AlertDialog.Builder(this).setTitle("Метка").setItems(labels.map { it.name }.toTypedArray()) { _, index ->
+                changeMessages(refs, { repository, items -> repository.applyLabel(items, labels[index].id) }, { it })
+            }.setNegativeButton("Отмена", null).show()
+        })
+    }
+    private fun actionSheet(actions: List<Triple<String, MailIcon, () -> Unit>>) {
+        val dialog = android.app.Dialog(this)
+        val content = vertical().apply { background = shape(Color.rgb(31, 31, 34), 18); setPadding(dp(8), dp(10), dp(8), dp(12)) }
+        content.addView(View(this).apply { background = shape(Color.rgb(72, 72, 78), 2) }, LinearLayout.LayoutParams(dp(36), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(10) })
+        actions.forEach { (name, icon, action) -> content.addView(row().apply {
+            minimumHeight = dp(46); setPadding(dp(12), 0, dp(12), 0)
+            addView(ImageView(this@MainActivity).apply { setImageDrawable(MailIconDrawable(icon, Color.rgb(226, 226, 230))) }, LinearLayout.LayoutParams(dp(24), dp(24)))
+            addView(text(name, 14f).apply { setPadding(dp(16), 0, 0, 0) }); contentDescription = name
+            setOnClickListener { dialog.dismiss(); action() }
+        }) }
+        dialog.setContentView(ScrollView(this).apply { addView(content); isFillViewport = true })
+        dialog.window?.apply { setBackgroundDrawableResource(android.R.color.transparent); setGravity(Gravity.BOTTOM); setLayout(-1, -2) }
+        dialog.show(); dialog.window?.setLayout(-1, -2)
+    }
+    private fun selectionActions() {
+        val refs = selectedMessages.toList()
+        actionSheet(listOf(
+            Triple("Выбрать все загруженные", MailIcon.CHECK) { selectedMessages.addAll(page.messages.map { it.ref }); inboxToolbar(); renderMessages() },
+            Triple("Не прочитано", MailIcon.UNREAD) { flagMessages(refs, MailFlag.READ, false) },
+            Triple("Важное", MailIcon.IMPORTANT) { flagMessages(refs, MailFlag.IMPORTANT, true) },
+            Triple("Убрать из важных", MailIcon.IMPORTANT) { flagMessages(refs, MailFlag.IMPORTANT, false) },
+            Triple("В папку", MailIcon.FOLDER) { chooseFolder(refs) }, Triple("Метка", MailIcon.TAG) { chooseLabel(refs) }))
+    }
+    private fun withBody(summary: MailSummary, action: (MailBody) -> Unit) {
+        if (demo) { notice("Это вымышленное письмо"); return }
+        val selected = owner(summary.ref)
+        task({ repository(selected).body(summary.ref) }, { body -> action(body.copy(summary = body.summary.copy(ref = summary.ref))) })
+    }
+    private fun forward(body: MailBody) {
+        if (!demo) { account = owner(body.summary.ref); storage.activeId = account!!.id }
+        compose(ComposeDraft(subject = "Fwd: ${body.summary.subject}", body = "\n\n— Пересылаемое письмо —\n${body.text}"))
+    }
+    private fun printMessage(body: MailBody) {
+        val document = WebView(this)
+        document.settings.apply { javaScriptEnabled = false; allowFileAccess = false; allowContentAccess = false; blockNetworkLoads = true }
+        web?.destroy(); web = document
+        document.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String) {
+                val manager = getSystemService(android.print.PrintManager::class.java)
+                manager.print(body.summary.subject, view.createPrintDocumentAdapter("Письмо"), null)
+            }
+        }
+        document.loadDataWithBaseURL(null, "<h2>${WebMailData.html(body.summary.subject)}</h2>" + WebMailData.html(body.summary.from) + WebMailData.html(body.text), "text/html", "UTF-8", null)
+    }
+    private fun messageActions(summary: MailSummary) {
+        val refs = listOf(summary.ref)
+        actionSheet(listOf(
+            Triple("Ответить", MailIcon.REPLY) { withBody(summary) { prepareReply(it, false) } },
+            Triple("Переслать", MailIcon.FORWARD) { withBody(summary) { forward(it) } },
+            Triple("Удалить", MailIcon.TRASH) { moveMessages(refs, "trash") },
+            Triple("В архив", MailIcon.ARCHIVE) { moveMessages(refs, "archive") },
+            Triple(if (summary.unread) "Прочитано" else "Не прочитано", MailIcon.UNREAD) { flagMessages(refs, MailFlag.READ, summary.unread) },
+            Triple(if (summary.important) "Убрать из важных" else "Важное", MailIcon.IMPORTANT) { flagMessages(refs, MailFlag.IMPORTANT, !summary.important) },
+            Triple("В папку", MailIcon.FOLDER) { chooseFolder(refs) }, Triple("Метка", MailIcon.TAG) { chooseLabel(refs) },
+            Triple("Это спам", MailIcon.SPAM) { spamMessages(refs) },
+            Triple("Распечатать", MailIcon.PRINT) { withBody(summary) { printMessage(it) } }))
     }
 
     private fun compose(draft: ComposeDraft = ComposeDraft()) {
@@ -649,7 +858,7 @@ open class MainActivity : ComponentActivity() {
         content.addView(toggle)
         content.addView(label("Периодическая проверка примерно раз в 15 минут. Android может задерживать её при энергосбережении. Мгновенная доставка ещё не подключена.", 14f, secondary))
         content.addView(button("Аккаунты") { accountPicker() })
-        content.addView(label("Черновики в этой сборке хранятся локально. Категории, управление рассылками и серверные подписи будут подключены на следующих этапах.", 14f, secondary))
+        content.addView(label("Черновики и подпись хранятся на устройстве. Настройки отключения рассылок сохраняются в Яндекс Почте.", 14f, secondary))
         if (!demo) content.addView(button("Выйти из аккаунта на этом устройстве") { confirmLogout() })
         fillScroll(content)
     }
@@ -660,14 +869,14 @@ open class MainActivity : ComponentActivity() {
                     val selected = account!!; storage.removeAccount(selected.id)
                     getSystemService(NotificationManager::class.java).activeNotifications.filter { it.tag?.startsWith(selected.id) == true }
                         .forEach { getSystemService(NotificationManager::class.java).cancel(it.tag, it.id) }
-                    account = storage.accounts().firstOrNull(); folders = emptyList(); page = MailPage(emptyList(), false)
+                    account = storage.accounts().firstOrNull(); unified = false; filter = ""; query = ""; selectedMessages.clear(); folders = emptyList(); page = MailPage(emptyList(), false)
                     MailSyncJob.schedule(this); if (account?.hasWebSession != true) login() else { folder = "INBOX"; inbox() }
                 }.setNegativeButton("Отмена", null).show()
     }
 
     private fun download(ref: MailRef, attachment: MailAttachment) {
         if (demo) return
-        val selected = account!!
+        val selected = owner(ref)
         task({ repository(selected).attachment(ref, attachment.index) }, { bytes ->
             attachmentBytes = bytes
             saveAttachment.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -692,6 +901,8 @@ open class MainActivity : ComponentActivity() {
     private fun goBack() {
         if (sending) { notice("Идёт отправка. Дождитесь результата."); return }
         if (frame.childCount > 1) { frame.removeViewAt(frame.childCount - 1); return }
+        if (screen == "inbox" && selectedMessages.isNotEmpty()) { if (!mutating) { selectedMessages.clear(); inboxToolbar(); renderMessages() }; return }
+        if (screen == "mailing-detail") { mailingSenders(); return }
         if (screen == "compose") { saveEditor(); inbox(); return }
         if (screen in listOf("reader", "settings", "loading", "mailings")) { inbox(); return }
         if (screen == "login" && account?.hasWebSession == true) { inbox(); return }

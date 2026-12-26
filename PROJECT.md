@@ -28,13 +28,14 @@ Android implementation started on 25 December 2026. Native Kotlin screens use
 an authenticated browser mail session. A dedicated WebView handles normal Yandex
 sign-in and account selection; mail requests then run through the native transport.
 No code transfer, OAuth registration, or application password is required.
-Real-device sign-in and background delivery remain validation gates.
+The user confirmed real-device sign-in and native mail listing. New interaction
+flows, outgoing delivery and background notifications still need device validation.
 
 See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for implemented
 features, verification, and remaining work; [docs/AUTH_SETUP.md](docs/AUTH_SETUP.md)
 describes sign-in, session storage, and the private local build profile.
 
-The six UI references are stored locally in `.local/design-reference/`, excluded
+The UI references are stored locally in `.local/design-reference/`, excluded
 from Git together with the protocol research.
 
 ## Local research

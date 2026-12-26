@@ -136,8 +136,8 @@ class MainSessionTest {
         SavedSessionActivity.requestFailure = null
         activity.activityResultRegistry.dispatchResult(requestCode, Activity.RESULT_OK, Intent().putExtra("accountId", saved.id))
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (!texts().contains("Здесь пока нет писем") && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
-        assertTrue(texts().contains("Здесь пока нет писем"))
+        while (!texts().contains("В папке нет писем") && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
+        assertTrue(texts().contains("В папке нет писем"))
         assertFalse(texts().contains("Загрузка писем…"))
         assertFalse(texts().contains("Повторить"))
         views(activity.findViewById(android.R.id.content)).single { it.contentDescription == "Открыть меню" }.performClick()

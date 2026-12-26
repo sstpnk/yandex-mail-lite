@@ -18,7 +18,7 @@ data class MailAccount(val id: String, val email: String, val cookies: String = 
 }
 data class MailFolder(val name: String, val label: String, val unread: Int, val attributes: List<String>,
                       val parent: String = "", val total: Int = 0)
-data class MailRef(val folder: String, val mid: String)
+data class MailRef(val folder: String, val mid: String, val accountId: String = "")
 data class MailSummary(val ref: MailRef, val from: String, val subject: String, val date: Long,
                        val unread: Boolean, val important: Boolean, val attachment: Boolean,
                        val snippet: String = "", val count: Int = 1, val senderEmail: String = "",
@@ -33,6 +33,14 @@ data class ComposeDraft(val to: String = "", val cc: String = "", val bcc: Strin
                         val uncertain: Boolean = false, val signature: String? = null)
 data class NewMailState(val accountUid: String, val knownIds: List<String>, val newestDate: Long)
 enum class MailFlag { READ, IMPORTANT }
+
+data class MailLabel(val id: String, val name: String)
+data class MailSubscription(val email: String, val name: String, val hidden: Boolean,
+                            val avatarUrl: String = "", val letters: String = "", val color: String = "") {
+    fun portrait() = MailSummary(MailRef("", ""), name, "", 0, false, false, false,
+        senderEmail = email, avatarUrl = avatarUrl, avatarText = letters, avatarColor = color)
+}
+data class MailSubscriptions(val items: List<MailSubscription>, val optinEnabled: Boolean)
 
 object MailRules {
     fun newMessages(previous: NewMailState?, accountUid: String, messages: List<MailSummary>): List<MailSummary> {

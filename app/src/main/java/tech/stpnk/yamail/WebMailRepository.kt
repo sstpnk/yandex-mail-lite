@@ -120,19 +120,72 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
         return reply to cc
     }
 
-    fun flag(ref: MailRef, flag: MailFlag, value: Boolean) {
-        if (flag == MailFlag.READ) model("change", JSONObject().put("mids", JSONArray().put(ref.mid)).put("tids", JSONArray())
-            .put("action", profile.action(if (value) "read" else "unread")))
+    fun flag(ref: MailRef, flag: MailFlag, value: Boolean) = flag(listOf(ref), flag, value)
+    fun flag(refs: List<MailRef>, flag: MailFlag, value: Boolean) {
+        if (flag == MailFlag.READ) model("change", ids(refs).put("action", profile.action(if (value) "read" else "unread")))
         else {
             if (account.importantLabel.isBlank()) throw WebMailException("Метка важных писем недоступна")
-            model(if (value) "label" else "unlabel", JSONObject().put("ids", JSONArray().put(ref.mid)).put("tids", JSONArray())
-                .put("lid", JSONArray().put(account.importantLabel)))
+            applyLabel(refs, account.importantLabel, value)
         }
     }
 
-    fun move(ref: MailRef, target: String) {
-        model("change", JSONObject().put("mids", JSONArray().put(ref.mid)).put("tids", JSONArray())
-            .put("action", profile.action("move")).put("movefile", fid(target)))
+    private fun validateRefs(refs: List<MailRef>) {
+        require(refs.isNotEmpty() && refs.all { it.accountId.isBlank() || it.accountId == account.id }) { "Письма относятся к другому аккаунту" }
+    }
+    private fun ids(refs: List<MailRef>, labels: Boolean = false): JSONObject {
+        validateRefs(refs)
+        return JSONObject().put(if (labels) "ids" else "mids", JSONArray(refs.map { it.mid }.distinct())).put("tids", JSONArray())
+    }
+    fun move(ref: MailRef, target: String) = move(listOf(ref), target)
+    fun move(refs: List<MailRef>, target: String) {
+        model("change", ids(refs).put("action", profile.action("move")).put("movefile", fid(target)))
+    }
+    fun moveTo(refs: List<MailRef>, symbol: String) {
+        validateRefs(refs)
+        var target = folders().find { symbol in it.attributes }?.name
+        if (target == null && symbol == "archive") {
+            val created = model("archiveCreate") as JSONObject
+            target = created.getString("fid")
+        }
+        if (target.isNullOrBlank()) throw WebMailException("Папка недоступна: ${MailPresentation.folderName(symbol, symbol)}")
+        move(refs, target)
+    }
+    fun spam(refs: List<MailRef>) { model("change", ids(refs).put("action", profile.action("spam"))) }
+    fun labels(): List<MailLabel> = (model("labels") as JSONObject).getJSONArray("labels").objects()
+        .filter { it.optString("symbolicName").isBlank() }.map { MailLabel(it.getString("lid"), it.getString("name")) }
+    fun applyLabel(refs: List<MailRef>, label: String, value: Boolean = true) {
+        model(if (value) "label" else "unlabel", ids(refs, true).put("lid", JSONArray().put(label)))
+    }
+
+    private fun subscriptionRequest(operation: String, body: JSONObject): JSONObject {
+        model("identity") // Validate the selected mailbox before a response without a UID is accepted.
+        val path = profile.value(operation) + "?client_name=" + MailWebOrigin.encode(profile.value("subscriptionClientName")) +
+            "&client_version=" + MailWebOrigin.encode(profile.value("subscriptionClientVersion")) +
+            "&connection_id=" + MailWebOrigin.encode(connectionId) + "&uid=" + MailWebOrigin.encode(account.webUid)
+        val response = transport.post(path, body)
+        if (response.has("error") || response.has("errors")) throw WebMailException("Веб-почта не подтвердила настройку рассылки")
+        return response.optJSONObject("result") ?: throw WebMailException("Не удалось прочитать настройки рассылок")
+    }
+    fun subscriptions(): MailSubscriptions {
+        val settings = model("settings") as JSONObject
+        val optin = settings.opt("isOptinSubsEnabled") in listOf(true, 1, "1", "true")
+        val result = subscriptionRequest("subscriptionsPath", JSONObject().put("withEmailsInfo", true)
+            .put("optinEnabled", optin).put("optinEnabledAt", System.currentTimeMillis() / 1000))
+        fun read(key: String, hidden: Boolean) = result.getJSONArray(key).objects().map { row ->
+            MailSubscription(row.getString("email"), row.optString("displayName").ifBlank { row.getString("email") }, hidden,
+                row.optJSONObject("avatar")?.optString("url").orEmpty(), row.optJSONObject("monogram")?.optString("letters").orEmpty(),
+                row.optJSONObject("monogram")?.optString("color").orEmpty())
+        }
+        return MailSubscriptions(read("active", false) + read("hidden", true), optin)
+    }
+    fun setSubscription(item: MailSubscription, hidden: Boolean, moveExisting: Boolean, optinEnabled: Boolean): MailSubscriptions {
+        subscriptionRequest("subscriptionsUpdatePath", JSONObject().put("optinEnabled", optinEnabled).put("_ckey", account.ckey)
+            .put("connectionId", connectionId).put("subscriptions", JSONArray().put(JSONObject().put("email", item.email)
+                .put("action", profile.action(if (hidden) "hideSubscription" else "activateSubscription")).put("moveExisting", moveExisting))))
+        val refreshed = subscriptions()
+        if (refreshed.items.none { it.email.equals(item.email, true) && it.hidden == hidden })
+            throw WebMailException("Настройка ещё не подтверждена сервером. Обновите список рассылок перед повтором.")
+        return refreshed
     }
 
     fun attachment(ref: MailRef, index: Int): ByteArray {

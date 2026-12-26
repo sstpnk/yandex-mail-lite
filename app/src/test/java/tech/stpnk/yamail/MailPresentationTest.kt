@@ -8,6 +8,10 @@ import java.time.ZoneId
 class MailPresentationTest {
     private val zone = ZoneId.of("Europe/Moscow")
     private val now = Instant.parse("2026-12-26T09:40:00Z").toEpochMilli()
+    @Test fun calendarUsesInclusiveDocumentedDayRange() {
+        assertEquals("date-begin:2026-12-25 date-end:2026-12-25", MailPresentation.dayQuery(java.time.LocalDate.of(2026, 12, 25)))
+        assertEquals("date-begin:2028-02-29 date-end:2028-02-29", MailPresentation.dayQuery(java.time.LocalDate.of(2028, 2, 29)))
+    }
     @Test fun currentDatesUseTodayAndYesterday() {
         assertEquals("Сегодня", MailPresentation.group(now, now, zone))
         assertEquals("Вчера", MailPresentation.group(now - 86_400_000, now, zone))

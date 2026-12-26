@@ -9,6 +9,8 @@ object MailPresentation {
     private val locale = Locale("ru")
     private val months = listOf("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
 
+    fun dayQuery(date: java.time.LocalDate) = "date-begin:$date date-end:$date"
+
     fun folderName(symbol: String, serverName: String): String = when (symbol.lowercase()) {
         "inbox" -> "Входящие"
         "sent" -> "Отправленные"
@@ -17,6 +19,7 @@ object MailPresentation {
         "draft", "drafts" -> "Черновики"
         "outbox" -> "Исходящие"
         "template", "templates" -> "Шаблоны"
+        "archive" -> "Архив"
         else -> serverName
     }
 
