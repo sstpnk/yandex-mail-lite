@@ -66,13 +66,11 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
 
     fun folders(): List<MailFolder> {
         val data = model("folders") as JSONObject
-        fun flatten(array: JSONArray): List<MailFolder> = array.objects().flatMap {
+        return data.getJSONArray("folders").objects().map {
             val symbol = it.optString("symbol")
             val name = if (symbol == "inbox") "INBOX" else it.getString("fid")
-            listOf(MailFolder(name, it.optString("name"), it.optInt("new"), listOf(symbol))) +
-                (it.optJSONArray("subfolder")?.let { children -> flatten(children) } ?: emptyList())
+            MailFolder(name, it.optString("name"), it.optInt("new"), listOf(symbol))
         }
-        return flatten(data.getJSONArray("folders"))
     }
 
     private fun fid(folder: String) = if (folder == "INBOX") account.inboxFid else folder

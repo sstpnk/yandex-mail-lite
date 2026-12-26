@@ -74,6 +74,18 @@ class WebMailRepositoryTest {
         assertEquals(1, transport.calls)
         assertEquals("", transport.validatedUid)
     }
+    @Test fun foldersWithChildIdsDoNotRequireNestedObjects() {
+        val transport = Transport().apply {
+            data = JSONObject().put("folders", JSONArray()
+                .put(JSONObject().put("fid", "in").put("symbol", "inbox").put("name", "Inbox").put("new", 2))
+                .put(JSONObject().put("fid", "parent").put("name", "Parent").put("subfolder", JSONArray().put("child")))
+                .put(JSONObject().put("fid", "child").put("name", "Child").put("new", 3).put("subfolder", JSONArray())))
+        }
+        val folders = MailRepository(account, profile, transport).folders()
+        assertEquals(listOf("INBOX", "parent", "child"), folders.map { it.name })
+        assertEquals(listOf("Inbox", "Parent", "Child"), folders.map { it.label })
+        assertEquals(listOf(2, 0, 3), folders.map { it.unread })
+    }
     @Test fun nestedMutationErrorIsNotIgnored() {
         val transport = Transport().apply { data = JSONObject().put("error", "denied") }
         try { MailRepository(account, profile, transport).flag(MailRef("in", "id"), MailFlag.IMPORTANT, true); fail() }

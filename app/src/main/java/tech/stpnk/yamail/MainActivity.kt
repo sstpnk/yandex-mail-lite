@@ -179,6 +179,7 @@ open class MainActivity : ComponentActivity() {
         is WebMailException -> error.message ?: "Веб-почта отклонила запрос"
         is javax.net.ssl.SSLException -> "Не удалось проверить защищённое соединение с сервером. Проверьте дату и сеть на телефоне."
         is IOException -> "Не удалось выполнить запрос к почте. Проверьте соединение и повторите."
+        is org.json.JSONException, is ClassCastException -> "Не удалось прочитать данные почты. Повторите загрузку."
         is IllegalStateException, is IllegalArgumentException -> error.message ?: "Действие недоступно"
         else -> "Не удалось выполнить действие. Данные не удалены."
     }
@@ -237,7 +238,8 @@ open class MainActivity : ComponentActivity() {
         val selected = account ?: run { login(); return }
         if (load) {
             if (query.isBlank() && filter.isBlank()) storage.cached(selected.id, folder)?.let { page = it; renderMessages(); status.text = "Сохранённый список · обновление…" }
-            if (column.childCount < 3) column.addView(label("Загрузка писем…", color = secondary))
+            val loading = label("Загрузка писем…", color = secondary)
+            if (column.childCount < 3) column.addView(loading)
             val target = folder; val search = query; val currentFilter = filter
             task({
                 val repository = repository(selected)
@@ -250,6 +252,7 @@ open class MainActivity : ComponentActivity() {
                     status.text = "Письма загружены. Не удалось сохранить локальную копию на устройстве."
                 })
             }, { error ->
+                column.removeView(loading)
                 status.text = fail(error)
                 if (error is WebSessionRequiredException) column.addView(button("Повторить вход") { login() })
                 if (column.childCount < 4) column.addView(button("Повторить") { inbox() })
