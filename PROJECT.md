@@ -1,9 +1,10 @@
-# Yandex Mail Lite
+# Я.Почта
 
 An independent, lightweight Android client for Yandex Mail.
 
 ## Requirements
 
+- Display name: `Я.Почта`. Release APK: `Я.Почта-<version>.apk`.
 - Application ID / package: `tech.stpnk.yamail`.
 - Read and manage Yandex Mail and compose and send messages.
 - Notify the user when new mail arrives, including while the app is in the background.

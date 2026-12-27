@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Я.Почта Lite</string>
+    <string name="app_name">Я.Почта</string>
+    <string name="about_message">Я.Почта %1$s\nЛегкий клиент для Яндекс Почты. Без рекламы и аналитики</string>
     <string name="saved_session_unavailable">Android не смог открыть сохранённую сессию. Данные не удалены.</string>
 </resources>

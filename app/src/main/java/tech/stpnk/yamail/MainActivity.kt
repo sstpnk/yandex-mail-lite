@@ -200,6 +200,32 @@ open class MainActivity : ComponentActivity() {
         target.addView(View(this).apply { setBackgroundColor(Color.rgb(48, 48, 50)) }, LinearLayout.LayoutParams(-1, dp(1)))
     }
     private fun notice(text: String) { AlertDialog.Builder(this).setMessage(text).setPositiveButton("Понятно", null).show() }
+    protected open fun latestRelease(): AppRelease? = ReleaseUpdates.latest()
+    private fun about() {
+        val dialog = AlertDialog.Builder(this).setMessage(getString(R.string.about_message, BuildConfig.VERSION_NAME))
+            .setNeutralButton("Обновить", null).setPositiveButton("Понятно", null).create()
+        dialog.show()
+        val update = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+        update.setOnClickListener {
+            update.isEnabled = false; update.text = "Проверка…"
+            task({ latestRelease() }, { release ->
+                if (!dialog.isShowing) return@task
+                update.isEnabled = true; update.text = "Обновить"
+                when {
+                    release == null -> notice("Опубликованных релизов пока нет")
+                    !ReleaseUpdates.newer(release.version, BuildConfig.VERSION_NAME) -> notice("У вас актуальная версия: ${BuildConfig.VERSION_NAME}")
+                    else -> AlertDialog.Builder(this).setTitle("Доступна Я.Почта ${release.version}")
+                        .setMessage("Скачать APK из GitHub Releases? Установку обновления потребуется подтвердить в Android.")
+                        .setNegativeButton("Позже", null).setPositiveButton("Скачать APK") { _, _ -> external(release.apkUrl) }.show()
+                }
+            }, { error ->
+                if (dialog.isShowing) {
+                    update.isEnabled = true; update.text = "Обновить"
+                    notice(if (error is ReleaseUpdateException) error.message.orEmpty() else "Не удалось проверить обновления. Проверьте подключение и повторите.")
+                }
+            })
+        }
+    }
     private fun fail(error: Exception): String = when (error) {
         is WebSessionRequiredException -> "Сессия истекла. Откройте Аккаунты и войдите в Яндекс снова."
         is WebMailException -> error.message ?: "Веб-почта отклонила запрос"
@@ -225,7 +251,7 @@ open class MainActivity : ComponentActivity() {
         demo = false; unified = false; selectedMessages.clear()
         base("login")
         val content = vertical().apply { setPadding(dp(12), dp(24), dp(12), dp(24)) }
-        content.addView(label("Я.Почта Lite", 28f, bold = true))
+        content.addView(label(getString(R.string.app_name), 28f, bold = true))
         content.addView(label("Ваша почта. Без рекламы и лишних сервисов.", color = secondary))
         content.addView(button("Войти в Яндекс Почту") { webLogin.launch(Intent(this, WebLoginActivity::class.java)) })
         content.addView(label("Выберите аккаунт на странице Яндекса. Приложение сохранит почтовую сессию на этом телефоне.", 14f, secondary))
@@ -485,7 +511,7 @@ open class MainActivity : ComponentActivity() {
         item("Управление рассылками", MailIcon.NEWS) { mailingSenders() }
         item("Настройки", MailIcon.SETTINGS) { settings() }
         item("Выход", MailIcon.LOGOUT) { confirmLogout() }
-        item("О приложении", MailIcon.INFO) { notice("Я.Почта Lite 0.1.0\nЛёгкий клиент почты и аккаунтов") }
+        item("О приложении", MailIcon.INFO) { about() }
         val scroll = ScrollView(this).apply { addView(menu); isVerticalScrollBarEnabled = false }
         overlay.addView(scroll, FrameLayout.LayoutParams(minOf(dp(320), (resources.displayMetrics.widthPixels * 0.78).toInt()), -1))
         frame.addView(overlay, FrameLayout.LayoutParams(-1, -1))
