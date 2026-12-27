@@ -4,7 +4,8 @@ An independent, lightweight Android client for Yandex Mail.
 
 ## Requirements
 
-- Display name: `Я.Почта`. Release APK: `Я.Почта-<version>.apk`.
+- Display name: `Я.Почта`. Local APK: `Я.Почта-<version>.apk`.
+  GitHub asset: `Ya.Pochta-<version>.apk` (GitHub strips Cyrillic filenames).
 - Application ID / package: `tech.stpnk.yamail`.
 - Read and manage Yandex Mail and compose and send messages.
 - Notify the user when new mail arrives, including while the app is in the background.
