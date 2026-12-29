@@ -31,9 +31,19 @@ class InteractionActivity : MainActivity() {
         val translationCalls = CopyOnWriteArrayList<Triple<MailBody, String, String>>()
         var translationFailure = false
         var languageFailure = false
+        var syncSchedules = 0
+        val localDrafts = java.util.concurrent.ConcurrentHashMap<String, ComposeDraft>()
+        val savedForms = CopyOnWriteArrayList<Map<String, String>>()
+        var failDraftSave = false
         var translationGate: java.util.concurrent.CountDownLatch? = null
     }
     override fun availableAccounts() = accounts
+    override fun scheduleMailSync() { syncSchedules++ }
+    override fun loadLocalDraft(id: String) = localDrafts[id] ?: ComposeDraft()
+    override fun storeLocalDraft(id: String, draft: ComposeDraft) {
+        if (draft.hasContent) localDrafts[id] = draft else localDrafts.remove(id)
+    }
+    override fun removeLocalDraft(id: String) { localDrafts.remove(id) }
     override fun translationLanguages(): List<TranslationLanguage> {
         if (languageFailure) throw MailTranslationException("Catalog unavailable")
         return listOf(TranslationLanguage("en", "Английский"), TranslationLanguage("ru", "Русский"))
@@ -45,9 +55,10 @@ class InteractionActivity : MainActivity() {
     }
     override fun repository(selected: MailAccount): MailRepository {
         val profile = WebProfile(JSONObject().put("modelsPath", "/test").put("service", "WEB").put("version", "1")
+            .put("composeModelsPath", "/compose").put("composeService", "COMPOSER").put("composeVersion", "1").put("savePath", "/save")
             .put("actions", JSONObject().put("read", "read").put("unread", "unread"))
             .put("pinnedSymbol", "pin").put("clearMethod", "purge")
-            .put("models", JSONObject().apply { listOf("folders", "messages", "change", "identity", "message", "body", "labels", "label", "unlabel", "folderClear", "translationLanguages").forEach { put(it, it) } }))
+            .put("models", JSONObject().apply { listOf("folders", "messages", "change", "identity", "initCompose", "message", "body", "labels", "label", "unlabel", "folderClear", "translationLanguages").forEach { put(it, it) } }))
         val transport = object : MailTransport {
             override val cookies = "synthetic=value"
             override fun post(path: String, json: JSONObject): JSONObject {
@@ -57,6 +68,7 @@ class InteractionActivity : MainActivity() {
                     requests.add(Triple(selected.id, name, params))
                     val data = when (name) {
                         "identity" -> JSONObject().put("uid", selected.webUid).put("ckey", "fresh-key")
+                        "initCompose" -> JSONObject().put("messageId", "new-draft-id")
                         "translationLanguages" -> JSONObject().put("translationLangs", JSONArray().put(JSONObject().put("lang", "ru").put("name", "Русский"))
                             .put(JSONObject().put("lang", "en").put("name", "Английский")))
                         "message" -> JSONObject().put("mid", params.getString("mid")).put("fid", "in").put("new", 1).put("subject", "Reader subject")
@@ -81,7 +93,11 @@ class InteractionActivity : MainActivity() {
                 }
                 return JSONObject().put("uid", selected.webUid).put("models", responseModels)
             }
-            override fun form(path: String, fields: Map<String, String>) = JSONObject()
+            override fun form(path: String, fields: Map<String, String>): JSONObject {
+                savedForms.add(fields.toMap())
+                return JSONObject().put("status", if (failDraftSave) "error" else "ok").put("storedmid", "server-draft")
+                    .put("\$sendbernar", JSONObject().put("status", "ok"))
+            }
             override fun download(path: String) = byteArrayOf()
         }
         return MailRepository(selected, profile, transport)
@@ -98,6 +114,8 @@ class MailInteractionTest {
         InteractionActivity.accounts = listOf(MailAccount("a", "a@example.invalid", "synthetic=value", "1", "key", "in"))
         InteractionActivity.requests.clear(); InteractionActivity.empty = false; InteractionActivity.threaded = false
         InteractionActivity.translationCalls.clear(); InteractionActivity.translationFailure = false; InteractionActivity.languageFailure = false; InteractionActivity.translationGate = null
+        InteractionActivity.syncSchedules = 0
+        InteractionActivity.localDrafts.clear(); InteractionActivity.savedForms.clear(); InteractionActivity.failDraftSave = false
         controller = Robolectric.buildActivity(InteractionActivity::class.java).setup(); activity = controller.get()
         await { rows().size == 30 }
     }
@@ -116,6 +134,49 @@ class MailInteractionTest {
     private fun openTranslationOptions() {
         rows().first().performClick(); await { views().filterIsInstance<android.webkit.WebView>().isNotEmpty() }
         icon("Перевести письмо").performClick(); await { views().any { it.contentDescription == "Язык перевода" } }
+    }
+    private fun input(name: String) = views().filterIsInstance<android.widget.EditText>().first { it.contentDescription == name }
+    @Test fun emptyOrWhitespaceOnlyEditorClosesWithoutDialogOrDraft() {
+        for (value in listOf("", " \t\n\u00a0")) {
+            icon("Написать").performClick(); input("Текст письма").setText(value)
+            input("Подпись").setText("Automatic signature")
+            controller.pause().resume()
+            icon("Закрыть письмо").performClick()
+            assertFalse(ShadowDialog.getShownDialogs().any { it.isShowing })
+            assertTrue(views().any { it.contentDescription == "Написать" })
+            assertTrue(InteractionActivity.localDrafts.isEmpty()); assertTrue(InteractionActivity.savedForms.isEmpty())
+        }
+    }
+    @Test fun localDraftResumesFromComposeButtonAfterActivityRecreation() {
+        icon("Написать").performClick(); input("Кому").setText("to@example.invalid")
+        input("Тема").setText("Keep subject"); input("Текст письма").setText("Keep body")
+        icon("Закрыть письмо").performClick()
+        (ShadowDialog.getLatestDialog() as android.app.AlertDialog).getButton(android.app.AlertDialog.BUTTON_NEUTRAL).performClick()
+        await { views().any { it.contentDescription == "Написать" } }
+        controller.recreate(); activity = controller.get(); await { rows().isNotEmpty() }
+        icon("Написать").performClick()
+        assertEquals("to@example.invalid", input("Кому").text.toString())
+        assertEquals("Keep subject", input("Тема").text.toString()); assertEquals("Keep body", input("Текст письма").text.toString())
+        assertTrue(InteractionActivity.savedForms.isEmpty())
+    }
+    @Test fun serverDraftIsSavedInDraftsAndDoesNotReplaceTheNextNewLetter() {
+        icon("Написать").performClick(); input("Текст письма").setText("Server draft text")
+        icon("Закрыть письмо").performClick()
+        (ShadowDialog.getLatestDialog() as android.app.AlertDialog).getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+        await { views().any { it.contentDescription == "Написать" } }
+        assertEquals("yes", InteractionActivity.savedForms.single()["nosend"])
+        assertEquals("draft", InteractionActivity.savedForms.single()["save_symbol"])
+        assertTrue(InteractionActivity.localDrafts.isEmpty())
+        icon("Написать").performClick(); assertEquals("", input("Текст письма").text.toString())
+    }
+    @Test fun rejectedServerSaveKeepsTheLocalDraftAndEditor() {
+        InteractionActivity.failDraftSave = true
+        icon("Написать").performClick(); input("Текст письма").setText("Do not lose this")
+        icon("Закрыть письмо").performClick()
+        (ShadowDialog.getLatestDialog() as android.app.AlertDialog).getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+        await { views().filterIsInstance<TextView>().any { it.text.toString().startsWith("Сохранение на сервере не подтверждено") } }
+        assertEquals("Do not lose this", InteractionActivity.localDrafts["a"]!!.body)
+        assertEquals("Do not lose this", input("Текст письма").text.toString())
     }
     @Test fun translationStartsOnlyOnClickAndOriginalCanBeShownWithoutNetwork() {
         openTranslationOptions()
@@ -196,6 +257,20 @@ class MailInteractionTest {
         assertFalse(views().any { it.contentDescription == "Выбрано" })
         assertTrue(views().filterIsInstance<TextView>().any { it.text == "Входящие" })
     }
+    @Test fun backgroundSchedulingIsRestoredWhenReturningToAnExistingAccount() {
+        assertTrue(InteractionActivity.syncSchedules > 0)
+        val before = InteractionActivity.syncSchedules
+        controller.pause().resume()
+        assertTrue(InteractionActivity.syncSchedules > before)
+    }
+    @Test fun settingsButtonsHaveSidePaddingAndVerticalGaps() {
+        icon("Открыть меню").performClick()
+        (views().filterIsInstance<TextView>().first { it.text == "Настройки" }.parent as View).performClick()
+        val buttons = views().filterIsInstance<android.widget.Button>().filterNot { it is android.widget.CompoundButton }
+        assertTrue(buttons.any { it.text == "Проверить почту сейчас" })
+        assertTrue(buttons.all { val p = it.layoutParams as android.widget.LinearLayout.LayoutParams; p.topMargin > 0 && p.bottomMargin > 0 })
+        assertTrue((buttons.first().parent as View).paddingLeft > 0)
+    }
     @Test fun selectedReadUsesBulkRequest() {
         rows()[0].performLongClick(); rows()[1].performClick(); icon("Прочитано").performClick()
         await { InteractionActivity.requests.any { it.second == "change" } && views().none { it.contentDescription == "Выбрано" } }
@@ -227,8 +302,11 @@ class MailInteractionTest {
     @Test fun automaticReadUpdatesTheReaderActionToUnread() {
         rows().first().performClick()
         await { InteractionActivity.requests.any { it.second == "change" } && views().filterIsInstance<android.webkit.WebView>().isNotEmpty() }
-        // Drain the action result posted from the worker before opening the menu.
-        await { views().any { it.contentDescription == "Отключить внешние изображения" } }
+        // A recorded request precedes its completion callback. Wait for the worker,
+        // then drain the callback before inspecting the menu's updated read action.
+        val worker = MainActivity::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(activity) as java.util.concurrent.ExecutorService
+        worker.submit {}.get(8, TimeUnit.SECONDS)
         shadowOf(Looper.getMainLooper()).idle()
         icon("Действия").performClick()
         val menu = descendants(ShadowDialog.getLatestDialog().window!!.decorView)

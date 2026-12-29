@@ -35,6 +35,16 @@ data class ComposeDraft(val to: String = "", val cc: String = "", val bcc: Strin
                         val attachments: List<OutgoingAttachment> = emptyList(),
                         val originalHtml: String? = null, val originalText: String = "",
                         val sendAt: Long = 0, val replyReminderAt: Long = 0, val deliveryReport: Boolean = false) {
+    val hasContent: Boolean get() {
+        if (listOf(to, cc, bcc, subject, body).any { it.isNotBlank() } || attachments.isNotEmpty() || uncertain) return true
+        // An automatic signature and delivery settings do not create a letter.
+        // Preserve untouched HTML-only server drafts, including inline images.
+        if (originalHtml != null && body == originalText) {
+            val document = org.jsoup.Jsoup.parse(originalHtml)
+            return document.text().isNotBlank() || document.select("img,svg,video,audio").isNotEmpty()
+        }
+        return false
+    }
     fun toJson() = JSONObject().put("to", to).put("cc", cc).put("bcc", bcc).put("subject", subject).put("body", body)
         .put("replyId", replyId).put("uncertain", uncertain).put("serverMid", serverMid).put("messageId", messageId)
         .put("attachments", org.json.JSONArray().apply { attachments.forEach { put(it.toJson()) } })
@@ -71,7 +81,9 @@ data class MailSubscriptions(val items: List<MailSubscription>, val optinEnabled
 object MailRules {
     fun newMessages(previous: NewMailState?, accountUid: String, messages: List<MailSummary>): List<MailSummary> {
         if (previous == null || previous.accountUid != accountUid) return emptyList()
-        return messages.filter { it.ref.mid !in previous.knownIds && it.date >= previous.newestDate && it.unread }
+        // A newly arrived message may already be marked read by the server.
+        // Arrival detection must not depend on that independently changing flag.
+        return messages.filter { it.ref.mid !in previous.knownIds && it.date >= previous.newestDate }
             .distinctBy { it.ref.mid }
     }
     fun nextState(accountUid: String, messages: List<MailSummary>, previous: NewMailState?): NewMailState =

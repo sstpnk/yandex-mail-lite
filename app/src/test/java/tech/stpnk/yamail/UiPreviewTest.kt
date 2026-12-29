@@ -66,6 +66,15 @@ class UiPreviewTest {
             galleryCanvas.drawText(icon.name, x + 26f, y + 90f, caption)
         }
         File(directory, "icons-menu.png").outputStream().use { gallery.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val notificationPreview = Bitmap.createBitmap(480, 160, Bitmap.Config.ARGB_8888)
+        val notificationCanvas = Canvas(notificationPreview).apply { drawColor(Color.rgb(18, 18, 18)) }
+        listOf(24, 48, 96).forEachIndexed { index, size ->
+            activity.getDrawable(R.drawable.ic_mail)!!.mutate().apply {
+                setTint(Color.WHITE); setBounds(32 + index * 144, 32, 32 + index * 144 + size, 32 + size)
+                draw(notificationCanvas)
+            }
+        }
+        File(directory, "notification-icon.png").outputStream().use { notificationPreview.compress(Bitmap.CompressFormat.PNG, 100, it) }
         (all().filterIsInstance<TextView>().first { it.text == "Управление рассылками" }.parent as View).performClick()
         snapshot("mailings")
         all().first { it.contentDescription == "Рассылка: Новости проекта" }.performClick()

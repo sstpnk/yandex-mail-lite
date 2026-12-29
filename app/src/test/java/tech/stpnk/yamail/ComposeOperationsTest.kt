@@ -227,7 +227,7 @@ class ComposeOperationsTest {
         assertTrue(saved.body.contains("Signature")); assertEquals("", saved.signature)
         repo.saveServerDraft(saved, saved.signature.orEmpty())
         assertEquals(1, t.uploads.size)
-        assertTrue(t.forms.all { it.first == "/save" && it.second["nosend"] == "yes" })
+        assertTrue(t.forms.all { it.first == "/save" && it.second["nosend"] == "yes" && it.second["save_symbol"] == "draft" })
         assertEquals("saved-mid", t.forms.last().second["overwrite"]); assertEquals("1.2", t.forms.last().second["parts"])
         assertEquals(1, t.requests.count { it.second.getJSONArray("models").getJSONObject(0).getString("name") == "initCompose" })
     }

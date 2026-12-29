@@ -26,19 +26,7 @@ class MailSyncJob : JobService() {
         running = worker.submit {
             var retry = false
             try {
-                val storage = MailStorage(this)
-                if (storage.notifications) {
-                    for (account in storage.accounts().filter { it.hasWebSession }) {
-                        if (current != generation.get()) break
-                        try {
-                            val (state, messages) = MailRepository.create(this, account).newMail(storage.state(account.id))
-                            if (current != generation.get() || !storage.notifications || storage.accounts().none { it.id == account.id }) break
-                            for (message in messages) notifyMessage(this, account, message)
-                            storage.setState(account.id, state)
-                        } catch (_: WebSessionRequiredException) { /* A fresh interactive login is required. */ }
-                        catch (_: java.io.IOException) { retry = true }
-                    }
-                }
+                retry = MailSync.check(this) { current == generation.get() }.retry
             } catch (_: java.security.GeneralSecurityException) { retry = false }
             finally { if (current == generation.get()) jobFinished(params, retry) }
         }
@@ -52,19 +40,33 @@ class MailSyncJob : JobService() {
         private const val JOB_ID = 1001
         private const val CHANNEL = "new-mail"
         fun schedule(context: Context) {
-            val scheduler = context.getSystemService(JobScheduler::class.java)
             val storage = MailStorage(context)
-            if (!storage.notifications || storage.accounts().none { it.hasWebSession }) { scheduler.cancel(JOB_ID); return }
+            val enabled = storage.notifications
+            ensureScheduled(context, enabled, enabled && storage.accounts().any { it.hasWebSession })
+        }
+        internal fun ensureScheduled(context: Context, enabled: Boolean, hasAccounts: Boolean) {
+            val scheduler = context.getSystemService(JobScheduler::class.java)
+            if (!enabled || !hasAccounts) { scheduler.cancel(JOB_ID); return }
+            val component = ComponentName(context, MailSyncJob::class.java)
+            val pending = scheduler.getPendingJob(JOB_ID)
+            // Replacing a healthy periodic job resets its window and may stop a running check.
+            if (pending != null && pending.service == component && pending.isPeriodic && pending.isPersisted &&
+                pending.intervalMillis == 15 * 60 * 1000L && pending.networkType == JobInfo.NETWORK_TYPE_ANY) return
             val job = JobInfo.Builder(JOB_ID, ComponentName(context, MailSyncJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true)
                 .setPeriodic(15 * 60 * 1000L).setBackoffCriteria(60_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL).build()
             check(scheduler.schedule(job) == JobScheduler.RESULT_SUCCESS) { "Android не разрешил запланировать проверку почты" }
         }
 
-        fun notifyMessage(context: Context, account: MailAccount, message: MailSummary) {
-            if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        fun notificationsAvailable(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Новые письма", NotificationManager.IMPORTANCE_DEFAULT))
+            return manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+        }
+        fun notifyMessage(context: Context, account: MailAccount, message: MailSummary): Boolean {
+            if (!notificationsAvailable(context)) return false
+            val manager = context.getSystemService(NotificationManager::class.java)
             val intent = Intent(context, MainActivity::class.java).apply {
                 data = Uri.Builder().scheme("yamail").authority("message").appendPath(account.id)
                     .appendPath(message.ref.folder).appendPath(message.ref.mid).build()
@@ -76,8 +78,18 @@ class MailSyncJob : JobService() {
             val notification = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_mail)
                 .setContentTitle(message.from).setContentText(message.subject).setSubText(account.email)
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(pending).setAutoCancel(true)
-                .setGroup(account.id).build()
-            manager.notify(account.id + ":" + message.ref.folder, message.ref.mid.hashCode(), notification)
+                .setOnlyAlertOnce(true).build()
+            return try { manager.notify(account.id + ":" + message.ref.folder, message.ref.mid.hashCode(), notification); true }
+                catch (_: SecurityException) { false }
+        }
+        fun isScheduled(context: Context) = context.getSystemService(JobScheduler::class.java).getPendingJob(JOB_ID) != null
+        fun testNotification(context: Context): Boolean {
+            if (!notificationsAvailable(context)) return false
+            val pending = PendingIntent.getActivity(context, 1, Intent(context, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val notice = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_mail).setContentTitle("Я.Почта")
+                .setContentText("Тестовое уведомление. Показ уведомлений работает.").setContentIntent(pending).setAutoCancel(true).build()
+            return try { context.getSystemService(NotificationManager::class.java).notify("notification-test", 0, notice); true }
+                catch (_: SecurityException) { false }
         }
     }
 }

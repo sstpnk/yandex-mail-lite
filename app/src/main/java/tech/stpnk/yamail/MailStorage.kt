@@ -83,6 +83,10 @@ class MailStorage(context: Context) {
     var externalImages: Boolean
         get() = preferences.getBoolean("externalImages", true)
         set(value) { preferences.edit().putBoolean("externalImages", value).apply() }
+    internal var lastSync: MailSyncReport?
+        get() = try { preferences.getString("lastMailSync", null)?.let { MailSyncReport.fromJson(JSONObject(it)) } }
+            catch (_: org.json.JSONException) { null }
+        set(value) { preferences.edit().putString("lastMailSync", value?.toJson()?.toString()).apply() }
 
     fun state(id: String): NewMailState? {
         val json = JSONObject(read("$id:sync") ?: return null)
@@ -97,9 +101,14 @@ class MailStorage(context: Context) {
 
     fun draft(id: String): ComposeDraft {
         val json = JSONObject(read("$id:draft") ?: "{}")
-        return ComposeDraft.fromJson(json)
+        val draft = ComposeDraft.fromJson(json)
+        if (draft.hasContent) return draft
+        clearDraft(id)
+        return ComposeDraft()
     }
-    fun saveDraft(id: String, draft: ComposeDraft) = write("$id:draft", draft.toJson().toString())
+    fun saveDraft(id: String, draft: ComposeDraft) {
+        if (draft.hasContent) write("$id:draft", draft.toJson().toString()) else clearDraft(id)
+    }
     fun clearDraft(id: String) { preferences.edit().remove("$id:draft").apply() }
 
     fun refreshCookies(id: String, uid: String, cookies: String): Unit = synchronized(accountLock) {

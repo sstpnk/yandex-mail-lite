@@ -79,6 +79,7 @@ open class MainActivity : ComponentActivity() {
     private var readerThread: MailRef? = null
     private var attachmentBytes: ByteArray? = null
     private var openingNotification = false
+    private var refreshSyncStatus: (() -> Unit)? = null
     private lateinit var images: MailImages
     private val expandedFolders = mutableSetOf<String>()
     private val profiles = mutableMapOf<String, MailSummary>()
@@ -123,7 +124,7 @@ open class MainActivity : ComponentActivity() {
                 }
                 require((current.attachments + added).sumOf { it.size.toLong() } <= 25 * 1024 * 1024) { "Общий размер вложений больше 25 МБ" }
                 val next = current.copy(attachments = current.attachments + added)
-                account?.let { storage.saveDraft(it.id, next) }; compose(next)
+                account?.let { storeLocalDraft(it.id, next) }; compose(next)
             } catch (error: Exception) { notice(if (error is SecurityException) "Не удалось сохранить доступ к файлу. Выберите его из другого источника." else fail(error)) }
         }
     }
@@ -144,7 +145,7 @@ open class MainActivity : ComponentActivity() {
             folder = state?.getString("folder") ?: "INBOX"
             unified = state?.getBoolean("unified") == true && accounts.count { it.hasWebSession } > 1
             if (account?.hasWebSession != true) login()
-            else if (state?.getString("screen") == "compose") compose(storage.draft(account!!.id)) else inbox()
+            else if (state?.getString("screen") == "compose") compose(loadLocalDraft(account!!.id)) else inbox()
             if (account?.hasWebSession == true && intent.hasExtra("mid")) openNotification(intent)
         } catch (_: java.security.GeneralSecurityException) {
             login("Android не смог открыть защищённое хранилище. Данные не удалены.")
@@ -154,6 +155,10 @@ open class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openNotification(intent) }
     override fun onResume() {
         super.onResume()
+        try { scheduleMailSync() }
+        catch (_: java.security.GeneralSecurityException) { /* Login reports unavailable credential storage. */ }
+        catch (_: IllegalStateException) { /* Settings exposes the missing task and allows a retry. */ }
+        if (screen == "settings") refreshSyncStatus?.invoke()
         if (screen != "login") return
         try {
             val saved = availableAccounts().filter { it.hasWebSession }
@@ -172,7 +177,7 @@ open class MainActivity : ComponentActivity() {
 
     private fun saveEditor() {
         val id = editorAccount ?: return
-        editor?.let { storage.saveDraft(id, it()) }
+        editor?.let { storeLocalDraft(id, it()) }
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
@@ -210,7 +215,7 @@ open class MainActivity : ComponentActivity() {
         isFillViewport = true; addView(content); column.addView(this, LinearLayout.LayoutParams(-1, 0, 1f))
     }
     private fun base(name: String) {
-        translationDialog?.dismiss(); translationDialog = null
+        translationDialog?.dismiss(); translationDialog = null; refreshSyncStatus = null
         generation++; loadingPage = false; mutating = false
         if (name != "reader" && name != "loading") readerTranslation = null
         editor = null; editorAccount = null
@@ -307,6 +312,10 @@ open class MainActivity : ComponentActivity() {
     protected open fun repository(selected: MailAccount): MailRepository = MailRepository.create(this, selected)
     protected open fun translateLetter(body: MailBody, source: String, target: String): MailTranslation = letterTranslator.translate(body, source, target)
     protected open fun translationLanguages(): List<TranslationLanguage> = letterTranslator.languages()
+    protected open fun scheduleMailSync() = MailSyncJob.schedule(this)
+    protected open fun loadLocalDraft(id: String) = storage.draft(id)
+    protected open fun storeLocalDraft(id: String, draft: ComposeDraft) = storage.saveDraft(id, draft)
+    protected open fun removeLocalDraft(id: String) = storage.clearDraft(id)
 
     private fun openAccount(connected: MailAccount) {
         account = connected; folders = emptyList(); page = MailPage(emptyList(), false)
@@ -324,7 +333,7 @@ open class MainActivity : ComponentActivity() {
         inboxHeader.removeAllViews()
         if (selectedMessages.isEmpty()) toolbar(inboxTitle(), actions = listOf(
             Triple("Поиск по дате", MailIcon.CALENDAR) { dateSearch() }, Triple("Поиск", MailIcon.SEARCH) { search() },
-            Triple("Написать", MailIcon.COMPOSE) { if (demo) compose() else compose(storage.draft(account!!.id)) }), target = inboxHeader)
+            Triple("Написать", MailIcon.COMPOSE) { if (demo) compose() else compose(loadLocalDraft(account!!.id)) }), target = inboxHeader)
         else {
             toolbar(selectedMessages.size.toString(), true, listOf(
                 Triple("Удалить", MailIcon.TRASH) { moveMessages(selectedMessages.toList(), "trash") },
@@ -667,7 +676,7 @@ open class MainActivity : ComponentActivity() {
         if (!demo && folders.any { it.name == ref.folder && it.attributes.any { symbol -> symbol == "draft" || symbol == "drafts" } }) {
             val selected = owner(ref)
             task({ repository(selected).serverDraft(ref) }, { draft ->
-                account = selected; storage.activeId = selected.id; storage.saveDraft(selected.id, draft); compose(draft)
+                account = selected; storage.activeId = selected.id; storeLocalDraft(selected.id, draft); compose(draft)
             }); return
         }
         if (demo) {
@@ -1059,10 +1068,10 @@ open class MainActivity : ComponentActivity() {
                     status.text = "Отправка… Не закрывайте экран."
                     task({ repository(selected).send(current, current.signature.orEmpty()) {
                         submissionStarted.set(true)
-                        storage.saveDraft(selected.id, current.copy(uncertain = true))
+                        storeLocalDraft(selected.id, current.copy(uncertain = true))
                     } }, {
                         sending = false; editor = null; editorAccount = null
-                        storage.clearDraft(selected.id); Toast.makeText(this, if (current.sendAt > 0) "Отложенная отправка сохранена в Яндекс Почте" else "Письмо принято веб-почтой", Toast.LENGTH_LONG).show(); inbox()
+                        removeLocalDraft(selected.id); Toast.makeText(this, if (current.sendAt > 0) "Отложенная отправка сохранена в Яндекс Почте" else "Письмо принято веб-почтой", Toast.LENGTH_LONG).show(); inbox()
                     }, { error ->
                         sending = false; setEditorBusy(false); uncertain = error is MailSubmissionUncertainException; submissionStarted.set(uncertain); saveEditor()
                         status.text = if (uncertain) "Результат не подтверждён. Проверьте Отправленные перед повторной отправкой." else "Письмо не отправлено. Черновик сохранён на устройстве."
@@ -1122,7 +1131,7 @@ open class MainActivity : ComponentActivity() {
                 addView(actionIcon("Удалить вложение ${attachment.name}", MailIcon.CLOSE) {
                     if (!sending) editor?.invoke()?.let { current ->
                         val next = current.copy(attachments = current.attachments.filterIndexed { position, _ -> position != index })
-                        account?.let { storage.saveDraft(it.id, next) }; compose(next)
+                        account?.let { storeLocalDraft(it.id, next) }; compose(next)
                     }
                 })
             })
@@ -1149,11 +1158,12 @@ open class MainActivity : ComponentActivity() {
         if (demo || sending) return
         val current = editor?.invoke() ?: return
         val selected = account ?: return
+        if (!current.hasContent) { removeLocalDraft(selected.id); if (close) inbox(); return }
         saveEditor(); sending = true; setEditorBusy(true); status.text = "Сохранение в Черновики…"
-        task({ repository(selected).saveServerDraft(current, current.signature.orEmpty()).also { storage.saveDraft(selected.id, it) } }, { saved ->
+        task({ repository(selected).saveServerDraft(current, current.signature.orEmpty()).also { storeLocalDraft(selected.id, it) } }, { saved ->
             sending = false; editor = null; editorAccount = null
-            if (close) inbox() else compose(saved)
-            Toast.makeText(this, "Черновик сохранён в Яндекс Почте", Toast.LENGTH_SHORT).show()
+            if (close) { removeLocalDraft(selected.id); inbox() } else compose(saved)
+            Toast.makeText(this, "Сохранено в папке «Черновики» Яндекс Почты", Toast.LENGTH_SHORT).show()
         }, { error ->
             sending = false; setEditorBusy(false); status.text = "Сохранение на сервере не подтверждено. Локальная копия сохранена."
             notice(fail(error))
@@ -1162,7 +1172,7 @@ open class MainActivity : ComponentActivity() {
     private fun composeTiming() {
         val current = editor?.invoke() ?: return
         fun apply(next: ComposeDraft) {
-            if (!demo) account?.let { storage.saveDraft(it.id, next) }
+            if (!demo) account?.let { storeLocalDraft(it.id, next) }
             compose(next)
         }
         fun pick(title: String, previous: Long, picked: (Long) -> Unit) {
@@ -1205,7 +1215,7 @@ open class MainActivity : ComponentActivity() {
                 results.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, contacts)
                 results.setOnItemClickListener { _, _, position, _ ->
                     val next = current.copy(to = listOf(current.to.trim().trimEnd(','), contacts[position]).filter { it.isNotBlank() }.joinToString(", "))
-                    storage.saveDraft(selected.id, next); dialog.dismiss(); compose(next)
+                    storeLocalDraft(selected.id, next); dialog.dismiss(); compose(next)
                 }
             }, { error -> if (dialog.isShowing && request == revision) message.text = fail(error) })
         }
@@ -1230,8 +1240,34 @@ open class MainActivity : ComponentActivity() {
 
     private fun settings() {
         base("settings"); toolbar("Настройки", true)
-        val content = vertical()
-        content.addView(label("Уведомления", 20f, bold = true))
+        val content = vertical().apply { setPadding(dp(16), dp(8), dp(16), dp(24)) }
+        fun heading(title: String) = content.addView(text(title, 20f, bold = true).apply { setPadding(0, dp(12), 0, dp(8)) })
+        fun action(title: String, click: () -> Unit) = content.addView(button(title, click).apply { background = shape(Color.rgb(36, 36, 39), 12) },
+            LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+        heading("Уведомления")
+        val health = label("", 13f, secondary).apply { background = shape(Color.rgb(29, 29, 32), 12); setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        fun updateHealth() {
+            val lines = mutableListOf<String>()
+            lines.add(if (!storage.notifications) "Фоновая проверка выключена" else if (MailSyncJob.isScheduled(this)) "Фоновая задача запланирована" else "Фоновая задача отсутствует. Нажмите «Проверить почту сейчас».")
+            if (!MailSyncJob.notificationsAvailable(this)) lines.add("Android заблокировал показ уведомлений приложения или канал «Новые письма».")
+            if (getSystemService(android.os.PowerManager::class.java).isPowerSaveMode)
+                lines.add("Включено энергосбережение. Android может блокировать сеть и откладывать проверку почты в фоне.")
+            if (Build.VERSION.SDK_INT >= 28 && getSystemService(android.app.ActivityManager::class.java).isBackgroundRestricted)
+                lines.add("Android ограничивает работу Я.Почты в фоне. Разрешите её в настройках приложения.")
+            storage.lastSync?.let { last ->
+                lines.add("Последняя проверка: ${DateFormat.format("dd.MM HH:mm", last.at)}. Ящиков: ${last.checked}, новых писем: ${last.found}, уведомлений: ${last.posted}.")
+                if (last.baselines > 0) lines.add("Первичная проверка: существующие письма запомнены без уведомлений.")
+                last.problems.forEach { problem -> lines.add(when (problem) {
+                    SyncProblem.PERMISSION -> "Письма найдены, но показ уведомлений запрещён. Они не помечены обработанными."
+                    SyncProblem.SESSION -> "Сессия одного из ящиков истекла. Повторите вход в этот аккаунт."
+                    SyncProblem.NETWORK -> "Не удалось подключиться к почте. Проверка будет повторена."
+                    SyncProblem.STORAGE -> "Защищённое хранилище недоступно. Разблокируйте устройство и откройте приложение."
+                    SyncProblem.RESPONSE -> "Не удалось разобрать ответ веб-почты. Проверка будет повторена."
+                }) }
+            } ?: lines.add("Фоновая проверка ещё не выполнялась")
+            health.text = lines.joinToString("\n")
+        }
+        refreshSyncStatus = { updateHealth() }
         val toggle = CheckBox(this).apply {
             text = "Проверять новую почту в фоне"; setTextColor(Color.WHITE); setPadding(dp(16), dp(12), dp(16), dp(12)); isChecked = storage.notifications
             setOnCheckedChangeListener { _, checked ->
@@ -1240,14 +1276,31 @@ open class MainActivity : ComponentActivity() {
                     isChecked = false; permissions.launch(Manifest.permission.POST_NOTIFICATIONS); return@setOnCheckedChangeListener
                 }
                 storage.notifications = checked; MailSyncJob.schedule(this@MainActivity)
+                updateHealth()
             }
         }
         content.addView(toggle)
         content.addView(label("Периодическая проверка примерно раз в 15 минут. Android может задерживать её при энергосбережении. Мгновенная доставка ещё не подключена.", 14f, secondary))
-        content.addView(button("Аккаунты") { accountPicker() })
-        content.addView(button("Подписи в Яндекс Почте") { serverSignatures() })
+        content.addView(health, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(10) }); updateHealth()
+        action("Проверить почту сейчас") check@{
+            if (demo || !storage.notifications) { notice("Сначала подключите почту и включите фоновую проверку"); return@check }
+            MailSyncJob.schedule(this); health.text = "Проверка почты…"
+            task({ MailSync.check(this) }, { updateHealth() }, { health.text = fail(it) })
+        }
+        action("Тестовое уведомление") {
+            if (!MailSyncJob.testNotification(this)) notice("Разрешите уведомления приложения и канал «Новые письма» в настройках Android")
+        }
+        action("Настройки уведомлений Android") {
+            startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
+        }
+        action("Работа приложения в фоне") {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+        heading("Аккаунты и письма")
+        action("Аккаунты") { accountPicker() }
+        action("Подписи в Яндекс Почте") { serverSignatures() }
         content.addView(label("Редактор сохраняет локальную копию. «Сохранить в Черновики» отправляет черновик с вложениями в Яндекс Почту. Настройки рассылок и закрепления также сохраняются на сервере.", 14f, secondary))
-        if (!demo) content.addView(button("Выйти из аккаунта на этом устройстве") { confirmLogout() })
+        if (!demo) action("Выйти из аккаунта на этом устройстве") { confirmLogout() }
         fillScroll(content)
     }
     private fun serverSignatures() {
@@ -1325,6 +1378,9 @@ open class MainActivity : ComponentActivity() {
         if (screen == "mailing-detail") { mailingSenders(); return }
         if (screen == "compose") {
             if (demo) { inbox(); return }
+            if (editor?.invoke()?.hasContent != true) {
+                account?.let { removeLocalDraft(it.id) }; inbox(); return
+            }
             AlertDialog.Builder(this).setTitle("Сохранить черновик?")
                 .setPositiveButton("В Яндекс Почту") { _, _ -> saveEditorToServer(true) }
                 .setNeutralButton("Только на устройстве") { _, _ -> saveEditor(); inbox() }.setNegativeButton("Продолжить", null).show(); return
