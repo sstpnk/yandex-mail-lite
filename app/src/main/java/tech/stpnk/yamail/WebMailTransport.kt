@@ -12,6 +12,7 @@ import javax.net.ssl.HttpsURLConnection
 
 class WebSessionRequiredException : IOException("Нужно снова войти в веб-почту Яндекса")
 class WebMailException(message: String) : IOException(message)
+class MailSubmissionUncertainException : IOException("Сервер не подтвердил результат. Проверьте Отправленные перед повтором.")
 
 class WebProfile(private val json: JSONObject) {
     fun model(operation: String): String = json.getJSONObject("models").getString(operation)
@@ -36,6 +37,7 @@ interface MailTransport {
     fun post(path: String, json: JSONObject): JSONObject
     fun form(path: String, fields: Map<String, String>): JSONObject
     fun download(path: String): ByteArray
+    fun upload(path: String, name: String, type: String, bytes: ByteArray): JSONObject = throw WebMailException("Загрузка вложений недоступна")
     fun validated(uid: String) {}
 }
 
@@ -63,6 +65,17 @@ class BrowserMailTransport(private val account: MailAccount, private val storage
     override fun form(path: String, fields: Map<String, String>): JSONObject = requestJson(path,
         fields.entries.joinToString("&") { MailWebOrigin.encode(it.key) + "=" + MailWebOrigin.encode(it.value) }.toByteArray(Charsets.UTF_8), "application/x-www-form-urlencoded")
     override fun download(path: String): ByteArray = request(path, null, "", 20 * 1024 * 1024)
+    override fun upload(path: String, name: String, type: String, bytes: ByteArray): JSONObject {
+        val boundary = "YaMail" + java.util.UUID.randomUUID().toString().replace("-", "")
+        val safeName = name.replace(Regex("[\\r\\n\"\\\\]"), "_")
+        val safeType = type.takeIf { it.matches(Regex("[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+")) } ?: "application/octet-stream"
+        val content = ByteArrayOutputStream().apply {
+            write(("--$boundary\r\nContent-Disposition: form-data; name=\"Filename\"\r\n\r\n$safeName\r\n" +
+                "--$boundary\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"$safeName\"\r\nContent-Type: $safeType\r\n\r\n").toByteArray(Charsets.UTF_8))
+            write(bytes); write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        return requestJson(path, content, "multipart/form-data; boundary=$boundary")
+    }
 
     private fun requestJson(path: String, bytes: ByteArray, type: String): JSONObject {
         val response = request(path, bytes, type, 8 * 1024 * 1024).toString(Charsets.UTF_8)
@@ -81,7 +94,7 @@ class BrowserMailTransport(private val account: MailAccount, private val storage
             if (account.userAgent.isNotBlank()) connection.setRequestProperty("User-Agent", account.userAgent)
             if (bytes != null) {
                 connection.requestMethod = "POST"; connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "$type; charset=utf-8")
+                connection.setRequestProperty("Content-Type", if (type.startsWith("multipart/")) type else "$type; charset=utf-8")
                 connection.setFixedLengthStreamingMode(bytes.size); connection.outputStream.use { it.write(bytes) }
             }
             val status = connection.responseCode

@@ -18,7 +18,7 @@ data class MailAccount(val id: String, val email: String, val cookies: String = 
 }
 data class MailFolder(val name: String, val label: String, val unread: Int, val attributes: List<String>,
                       val parent: String = "", val total: Int = 0)
-data class MailRef(val folder: String, val mid: String, val accountId: String = "")
+data class MailRef(val folder: String, val mid: String, val accountId: String = "", val threadId: String = "")
 data class MailSummary(val ref: MailRef, val from: String, val subject: String, val date: Long,
                        val unread: Boolean, val important: Boolean, val attachment: Boolean,
                        val snippet: String = "", val count: Int = 1, val senderEmail: String = "",
@@ -30,11 +30,37 @@ data class MailBody(val summary: MailSummary, val to: String, val cc: String, va
                     val html: String?, val attachments: List<MailAttachment>, val messageId: String)
 data class ComposeDraft(val to: String = "", val cc: String = "", val bcc: String = "",
                         val subject: String = "", val body: String = "", val replyId: String = "",
-                        val uncertain: Boolean = false, val signature: String? = null)
+                        val uncertain: Boolean = false, val signature: String? = null,
+                        val serverMid: String = "", val messageId: String = "",
+                        val attachments: List<OutgoingAttachment> = emptyList(),
+                        val originalHtml: String? = null, val originalText: String = "",
+                        val sendAt: Long = 0, val replyReminderAt: Long = 0, val deliveryReport: Boolean = false) {
+    fun toJson() = JSONObject().put("to", to).put("cc", cc).put("bcc", bcc).put("subject", subject).put("body", body)
+        .put("replyId", replyId).put("uncertain", uncertain).put("serverMid", serverMid).put("messageId", messageId)
+        .put("attachments", org.json.JSONArray().apply { attachments.forEach { put(it.toJson()) } })
+        .put("originalText", originalText).put("sendAt", sendAt).put("replyReminderAt", replyReminderAt).put("deliveryReport", deliveryReport)
+        .apply { signature?.let { put("signature", it) }; originalHtml?.let { put("originalHtml", it) } }
+    companion object {
+        fun fromJson(json: JSONObject) = ComposeDraft(json.optString("to"), json.optString("cc"), json.optString("bcc"),
+            json.optString("subject"), json.optString("body"), json.optString("replyId"), json.optBoolean("uncertain"),
+            if (json.has("signature")) json.getString("signature") else null, json.optString("serverMid"), json.optString("messageId"),
+            json.optJSONArray("attachments")?.objects()?.map(OutgoingAttachment::fromJson) ?: emptyList(),
+            if (json.has("originalHtml")) json.getString("originalHtml") else null, json.optString("originalText"),
+            json.optLong("sendAt"), json.optLong("replyReminderAt"), json.optBoolean("deliveryReport"))
+    }
+}
+
+data class OutgoingAttachment(val name: String, val type: String, val size: Int, val uri: String = "", val partId: String = "") {
+    fun toJson() = JSONObject().put("name", name).put("type", type).put("size", size).put("uri", uri).put("partId", partId)
+    companion object {
+        fun fromJson(json: JSONObject) = OutgoingAttachment(json.getString("name"), json.getString("type"), json.getInt("size"), json.optString("uri"), json.optString("partId"))
+    }
+}
 data class NewMailState(val accountUid: String, val knownIds: List<String>, val newestDate: Long)
 enum class MailFlag { READ, IMPORTANT }
 
 data class MailLabel(val id: String, val name: String)
+data class MailSignature(val id: Int, val html: String, val isDefault: Boolean)
 data class MailSubscription(val email: String, val name: String, val hidden: Boolean,
                             val avatarUrl: String = "", val letters: String = "", val color: String = "") {
     fun portrait() = MailSummary(MailRef("", ""), name, "", 0, false, false, false,

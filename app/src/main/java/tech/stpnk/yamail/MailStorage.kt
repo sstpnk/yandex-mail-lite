@@ -80,6 +80,9 @@ class MailStorage(context: Context) {
     var notifications: Boolean
         get() = preferences.getBoolean("notifications", false)
         set(value) { preferences.edit().putBoolean("notifications", value).apply() }
+    var externalImages: Boolean
+        get() = preferences.getBoolean("externalImages", true)
+        set(value) { preferences.edit().putBoolean("externalImages", value).apply() }
 
     fun state(id: String): NewMailState? {
         val json = JSONObject(read("$id:sync") ?: return null)
@@ -94,12 +97,9 @@ class MailStorage(context: Context) {
 
     fun draft(id: String): ComposeDraft {
         val json = JSONObject(read("$id:draft") ?: "{}")
-        return ComposeDraft(json.optString("to"), json.optString("cc"), json.optString("bcc"), json.optString("subject"),
-            json.optString("body"), json.optString("replyId"), json.optBoolean("uncertain"), if (json.has("signature")) json.getString("signature") else null)
+        return ComposeDraft.fromJson(json)
     }
-    fun saveDraft(id: String, draft: ComposeDraft) = write("$id:draft", JSONObject().put("to", draft.to).put("cc", draft.cc)
-        .put("bcc", draft.bcc).put("subject", draft.subject).put("body", draft.body).put("replyId", draft.replyId)
-        .put("uncertain", draft.uncertain).apply { draft.signature?.let { put("signature", it) } }.toString())
+    fun saveDraft(id: String, draft: ComposeDraft) = write("$id:draft", draft.toJson().toString())
     fun clearDraft(id: String) { preferences.edit().remove("$id:draft").apply() }
 
     fun refreshCookies(id: String, uid: String, cookies: String): Unit = synchronized(accountLock) {
@@ -114,11 +114,11 @@ class MailStorage(context: Context) {
         if (accounts().none { it.id == account.id && it.webUid == account.webUid }) return
         val id = account.id
         val rows = JSONArray()
-        page.messages.take(100).forEach { rows.put(JSONObject().put("mid", it.ref.mid).put("fid", it.ref.folder).put("from", it.from).put("subject", it.subject)
+        page.messages.take(100).forEach { rows.put(JSONObject().put("mid", it.ref.mid).put("tid", it.ref.threadId).put("fid", it.ref.folder).put("from", it.from).put("subject", it.subject)
             .put("date", it.date).put("unread", it.unread).put("important", it.important).put("attachment", it.attachment)
             .put("snippet", it.snippet).put("count", it.count).put("senderEmail", it.senderEmail).put("avatarUrl", it.avatarUrl)
             .put("avatarText", it.avatarText).put("avatarColor", it.avatarColor).put("thumbnailUrl", it.thumbnailUrl).put("attachmentName", it.attachmentName)) }
-        write("$id:cache", JSONObject().put("webVersion", 2).put("folder", folder).put("rows", rows).toString())
+        write("$id:cache", JSONObject().put("webVersion", 3).put("folder", folder).put("rows", rows).toString())
         if (folder == "INBOX" && state(id)?.accountUid != account.webUid) {
             setState(id, MailRules.nextState(account.webUid, page.messages, null))
         }
@@ -126,10 +126,10 @@ class MailStorage(context: Context) {
     fun cached(id: String, folder: String): MailPage? {
         try {
             val json = JSONObject(read("$id:cache") ?: return null)
-            if (json.optInt("webVersion") != 2 || json.getString("folder") != folder) return null
+            if (json.optInt("webVersion") != 3 || json.getString("folder") != folder) return null
             val rows = json.getJSONArray("rows")
             return MailPage((0 until rows.length()).map { rows.getJSONObject(it).let { row ->
-                MailSummary(MailRef(row.getString("fid"), row.getString("mid")), row.getString("from"), row.getString("subject"),
+                MailSummary(MailRef(row.getString("fid"), row.getString("mid"), threadId = row.optString("tid")), row.getString("from"), row.getString("subject"),
                     row.getLong("date"), row.getBoolean("unread"), row.getBoolean("important"), row.getBoolean("attachment"), row.optString("snippet"), row.optInt("count", 1),
                     row.optString("senderEmail"), row.optString("avatarUrl"), row.optString("avatarText"), row.optString("avatarColor"), row.optString("thumbnailUrl"), row.optString("attachmentName"))
             } }, false)

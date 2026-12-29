@@ -10,30 +10,32 @@ class WebMailRepositoryTest {
     private val profile = WebProfile(JSONObject().put("modelsPath", "/models").put("composeModelsPath", "/compose")
         .put("sendPath", "/send").put("service", "WEB").put("version", "1").put("composeService", "COMPOSE").put("importantSymbol", "important")
         .put("composeVersion", "1").put("tabs", JSONObject().put("news", "newsletter-tab").put("social", "social-tab")).put("models", JSONObject().apply {
-            listOf("messages", "identity", "folders", "labels", "accounts", "change", "label", "unlabel", "initCompose", "settings", "avatars").forEach { put(it, it) }
+            listOf("messages", "identity", "folders", "labels", "accounts", "change", "label", "unlabel", "initCompose", "settings", "avatars", "translationLanguages").forEach { put(it, it) }
         }).put("actions", JSONObject().put("read", "read").put("unread", "unread").put("move", "move")))
     private class Transport : MailTransport {
         override val cookies = "cookie=value"
         var uid = "1"
         var data: Any = JSONObject().put("messages", JSONArray()).put("details", JSONObject())
         var lastRequest = JSONObject()
+        val requests = mutableListOf<JSONObject>()
         var fields = emptyMap<String, String>()
         var calls = 0
         var validatedUid = ""
         var status = "ok"
         var payloads = emptyMap<String, Any>()
         override fun post(path: String, json: JSONObject): JSONObject {
-            lastRequest = json; calls++
+            lastRequest = json; requests.add(json); calls++
             return JSONObject().put("uid", uid).put("models", JSONArray().apply {
                 json.getJSONArray("models").objects().forEach {
                     val name = it.getString("name")
-                    put(JSONObject().put("name", name).put("status", status).put("data", payloads[name] ?: data))
+                    put(JSONObject().put("name", name).put("status", status).put("data", payloads[name]
+                        ?: if (name == "identity") JSONObject().put("uid", uid).put("ckey", "current-key") else data))
                 }
             })
         }
         override fun form(path: String, fields: Map<String, String>): JSONObject {
             calls++; this.fields = fields
-            return JSONObject().put("status", "ok").put("storedmid", "sent-id")
+            return JSONObject().put("status", "ok").put("storedmid", "sent-id").put("\$sendbernar", JSONObject().put("status", "ok"))
         }
         override fun download(path: String) = byteArrayOf()
         override fun validated(uid: String) { validatedUid = uid }
@@ -55,6 +57,19 @@ class WebMailRepositoryTest {
         assertFalse(transport.lastRequest.has("_uid"))
         assertTrue(result.account.hasWebSession)
     }
+    @Test fun translationLanguageCatalogUsesMailLocaleAndValidUniqueCodes() {
+        val transport = Transport().apply {
+            data = JSONObject().put("translationLangs", JSONArray().put(JSONObject().put("lang", "ru").put("name", "Русский"))
+                .put(JSONObject().put("lang", "en").put("name", "Английский")).put(JSONObject().put("lang", "en").put("name", "Duplicate"))
+                .put(JSONObject().put("lang", "invalid&value").put("name", "Invalid")))
+        }
+        val languages = MailRepository(account, profile, transport).translationLanguages()
+        assertEquals(listOf("en", "ru"), languages.map { it.code })
+        assertEquals("ru", transport.lastRequest.getJSONArray("models").getJSONObject(0).getJSONObject("params").getString("lang"))
+    }
+    @Test(expected = WebMailException::class) fun missingTranslationLanguagesAreNotShownAsAWorkingCatalog() {
+        MailRepository(account, profile, Transport()).translationLanguages()
+    }
     @Test fun missingResponseIdentityIsNotAcceptedDuringCookieOnlyBootstrap() {
         val transport = Transport().apply { uid = "" }
         try { MailRepository(account.copy(webUid = "", ckey = ""), profile, transport).bootstrap(); fail() }
@@ -73,6 +88,33 @@ class WebMailRepositoryTest {
         catch (_: WebMailException) { }
         assertEquals(1, transport.calls)
         assertEquals("", transport.validatedUid)
+    }
+    @Test fun readAndUnreadRefreshTheRequestKeyBeforeMutating() {
+        for (read in listOf(true, false)) {
+            val transport = Transport()
+            MailRepository(account.copy(ckey = "expired-key"), profile, transport).flag(MailRef("in", "id"), MailFlag.READ, read)
+            assertEquals(2, transport.calls)
+            assertFalse(transport.requests.first().has("_ckey"))
+            assertEquals("current-key", transport.lastRequest.getString("_ckey"))
+            val model = transport.lastRequest.getJSONArray("models").getJSONObject(0)
+            assertEquals(1, model.getJSONObject("meta").getInt("requestAttempt"))
+            assertEquals(if (read) "read" else "unread", model.getJSONObject("params").getString("action"))
+            assertEquals("id", model.getJSONObject("params").getJSONArray("mids").getString(0))
+        }
+    }
+    @Test fun readMutationRequiresAValidKeyAndMatchingIdentity() {
+        for (identity in listOf(JSONObject().put("uid", "2").put("ckey", "other-account"), JSONObject().put("uid", "1"))) {
+            val transport = Transport().apply { payloads = mapOf("identity" to identity) }
+            try { MailRepository(account, profile, transport).flag(MailRef("in", "id"), MailFlag.READ, true); fail() }
+            catch (_: WebSessionRequiredException) { }
+            assertEquals(1, transport.calls)
+        }
+    }
+    @Test fun rejectedReadMutationIsNotRetriedOrReportedAsSuccess() {
+        val transport = Transport().apply { payloads = mapOf("change" to JSONObject().put("error", "denied")) }
+        try { MailRepository(account, profile, transport).flag(MailRef("in", "id"), MailFlag.READ, true); fail() }
+        catch (_: WebMailException) { }
+        assertEquals(2, transport.calls)
     }
     @Test fun foldersWithChildIdsDoNotRequireNestedObjects() {
         val transport = Transport().apply {
@@ -138,7 +180,7 @@ class WebMailRepositoryTest {
         MailRepository(account, profile, transport).send(ComposeDraft(to = "recipient@example.invalid", body = "<private>"), "signature")
         assertEquals("fresh-message-id", transport.fields["message_id"]); assertEquals("", transport.fields["nosend"])
         assertEquals("person@example.invalid", transport.fields["from_mailbox"])
-        assertTrue(transport.fields.getValue("send").contains("&lt;private&gt;")); assertEquals(2, transport.calls)
+        assertTrue(transport.fields.getValue("send").contains("&lt;private&gt;")); assertEquals(3, transport.calls)
     }
     @Test fun summaryKeepsStringIdsSnippetsAndUnreadState() {
         val message = JSONObject().put("mid", "thread-id").put("last_mid", "message-id").put("fid", "in")

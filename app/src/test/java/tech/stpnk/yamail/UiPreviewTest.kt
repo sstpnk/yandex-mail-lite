@@ -19,7 +19,7 @@ import org.robolectric.annotation.GraphicsMode
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28], qualifiers = "w393dp-h760dp-xxhdpi")
+@Config(sdk = [28], qualifiers = "w393dp-h760dp-xxhdpi", shadows = [ScaleAwareWebViewShadow::class])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class UiPreviewTest {
     @Test fun render() {
@@ -53,6 +53,19 @@ class UiPreviewTest {
         all().filterIsInstance<MailSwipeRow>().first().close()
         all().first { it.contentDescription == "Открыть меню" }.performClick()
         snapshot("drawer")
+        val iconList = listOf(MailIcon.INBOX, MailIcon.NEWS, MailIcon.SOCIAL, MailIcon.ATTACHMENT, MailIcon.SENT, MailIcon.TRASH,
+            MailIcon.SPAM, MailIcon.DRAFT, MailIcon.ARCHIVE, MailIcon.IMPORTANT, MailIcon.UNREAD, MailIcon.MAILING_MANAGE, MailIcon.SETTINGS, MailIcon.LOGOUT, MailIcon.BROOM)
+        val gallery = Bitmap.createBitmap(900, 420, Bitmap.Config.ARGB_8888)
+        val galleryCanvas = Canvas(gallery).apply { drawColor(Color.rgb(45, 55, 78)) }
+        val caption = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.LTGRAY; textSize = 14f; textAlign = android.graphics.Paint.Align.CENTER }
+        iconList.forEachIndexed { index, icon ->
+            val x = index % 8 * 112 + 30; val y = index / 8 * 180 + 26
+            MailIconDrawable(icon, if (index < 4) Color.rgb(66, 174, 218) else Color.rgb(177, 183, 197), true).apply {
+                setBounds(x, y, x + 52, y + 52); draw(galleryCanvas)
+            }
+            galleryCanvas.drawText(icon.name, x + 26f, y + 90f, caption)
+        }
+        File(directory, "icons-menu.png").outputStream().use { gallery.compress(Bitmap.CompressFormat.PNG, 100, it) }
         (all().filterIsInstance<TextView>().first { it.text == "Управление рассылками" }.parent as View).performClick()
         snapshot("mailings")
         all().first { it.contentDescription == "Рассылка: Новости проекта" }.performClick()
@@ -75,5 +88,17 @@ class UiPreviewTest {
         org.junit.Assert.assertTrue(all().filterIsInstance<android.widget.ImageView>().any { it.drawable is MailEmptyDrawable })
         snapshot("empty")
         emptyController.pause().stop().destroy(); InteractionActivity.empty = false
+        val readerController = Robolectric.buildActivity(InteractionActivity::class.java).setup()
+        activity = readerController.get()
+        val readerDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8)
+        while (all().none { it.tag is MailRef } && System.nanoTime() < readerDeadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
+        all().first { it.tag is MailRef }.performClick()
+        while (all().none { it.contentDescription == "Действия с письмом" } && System.nanoTime() < readerDeadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
+        snapshot("reader")
+        all().first { it.contentDescription == "Перевести письмо" }.performClick()
+        val translateDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8)
+        while (org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing != true && System.nanoTime() < translateDeadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
+        org.junit.Assert.assertTrue(org.robolectric.shadows.ShadowDialog.getLatestDialog().isShowing)
+        readerController.pause().stop().destroy()
     }
 }

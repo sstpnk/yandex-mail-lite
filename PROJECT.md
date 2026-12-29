@@ -13,6 +13,9 @@ An independent, lightweight Android client for Yandex Mail.
 - Follow the mobile web mail reference for the inbox, drawer, and composer.
 - Keep mail and account management; omit the other-services bottom navigation,
   Other services, Jobs, original-app promotion, and the full-version link.
+- Server rules and snoozing incoming mail are explicitly out of scope at the user's request.
+- Translate message subject and body on demand through Yandex, with language selection
+  and instant return to the original. Never attach mail cookies to translation requests.
 - Keep `versionName` and `versionCode` unchanged until the user explicitly
   requests a version change.
 

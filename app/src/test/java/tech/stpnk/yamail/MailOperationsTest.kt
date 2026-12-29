@@ -33,7 +33,7 @@ class MailOperationsTest {
             }
             val name = json.getJSONArray("models").getJSONObject(0).getString("name")
             val data = when (name) {
-                "identity" -> JSONObject().put("uid", if (wrongUid) "2" else "1")
+                "identity" -> JSONObject().put("uid", if (wrongUid) "2" else "1").put("ckey", "fresh-key")
                 "settings" -> JSONObject().put("isOptinSubsEnabled", true)
                 "folders" -> JSONObject().put("folders", JSONArray().put(JSONObject().put("fid", "in").put("symbol", "inbox")))
                 "archiveCreate" -> JSONObject().put("fid", "archive-id")
@@ -48,11 +48,11 @@ class MailOperationsTest {
     @Test fun bulkReadSendsOneRequestAndRejectsCrossAccountIds() {
         val transport = Transport(); val repository = MailRepository(account, profile, transport)
         repository.flag(refs, MailFlag.READ, true)
-        assertEquals(1, transport.requests.size)
-        val params = transport.requests.single().second.getJSONArray("models").getJSONObject(0).getJSONObject("params")
+        assertEquals(2, transport.requests.size)
+        val params = transport.requests.last().second.getJSONArray("models").getJSONObject(0).getJSONObject("params")
         assertEquals(listOf("one", "two"), params.getJSONArray("mids").let { (0 until it.length()).map(it::getString) })
         try { repository.flag(listOf(MailRef("in", "wrong", "b")), MailFlag.READ, true); fail("Cross-account request") } catch (_: IllegalArgumentException) { }
-        assertEquals(1, transport.requests.size)
+        assertEquals(2, transport.requests.size)
     }
     @Test fun archiveCreatesMissingFolderBeforeMovingMessages() {
         val transport = Transport(); MailRepository(account, profile, transport).moveTo(refs, "archive")
