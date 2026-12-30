@@ -11,8 +11,12 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
                      private val readAttachment: (OutgoingAttachment) -> ByteArray = { throw WebMailException("Файл вложения недоступен") }) {
     private val connectionId = UUID.randomUUID().toString()
     private var requestKey = account.ckey
+    private val mutatingModels = setOf("change", "label", "unlabel", "archiveCreate", "folderClear", "settingsUpdate", "initCompose")
 
     private fun models(requests: List<Pair<String, JSONObject>>, compose: Boolean = false): Map<String, Any> {
+        // Composer reads also need the composer key rather than the stored mail
+        // key. Identity is excluded so the refresh itself cannot recurse.
+        if (requests.any { it.first in mutatingModels || (compose && it.first != "identity") }) refreshRequestKey(compose)
         val request = JSONObject().put("models", JSONArray().apply {
             requests.forEach { (operation, params) -> put(JSONObject().put("name", profile.model(operation)).put("params", params)
                 .put("meta", JSONObject().put("requestAttempt", 1))) }
@@ -34,7 +38,7 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
                     "identity" -> "проверку аккаунта"; "initCompose" -> "подготовку редактора"; "change" -> "изменение письма"
                     "folderClear" -> "очистку папки"; else -> "запрос данных"
                 }
-                throw WebMailException("Веб-почта отклонила $stage. Повторите вход, если ошибка сохраняется.")
+                throw WebMailException("Веб-почта отклонила $stage.")
             }
             val data = row.opt("data") ?: throw WebMailException("Пустой ответ веб-почты")
             if (data is JSONObject && data.has("error") && !data.isNull("error") && data.opt("error") !in listOf("", false, 0))
@@ -146,7 +150,6 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
 
     fun serverDraft(ref: MailRef): ComposeDraft {
         validateRefs(listOf(ref))
-        refreshRequestKey(compose = true)
         val params = JSONObject().put("ids", ref.mid).put("mailboxUid", JSONObject.NULL).put("usePublicName", "")
         val bodyParams = JSONObject(params.toString()).put("draft", "true").put("frequency", "0").put("is_spam", "false").put("raw", "false")
         val result = models(listOf("message" to params, "body" to bodyParams), compose = true)
@@ -180,9 +183,6 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
     fun flag(refs: List<MailRef>, flag: MailFlag, value: Boolean) {
         validateRefs(refs)
         if (flag == MailFlag.READ) {
-            // Reading mail can succeed with an expired request key. Obtain the current
-            // key from the selected account before changing its read state.
-            refreshRequestKey()
             model("change", ids(refs).put("action", profile.action(if (value) "read" else "unread")))
         }
         else {
@@ -211,9 +211,16 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
             target = created.getString("fid")
         }
         if (target.isNullOrBlank()) throw WebMailException("Папка недоступна: ${MailPresentation.folderName(symbol, symbol)}")
-        move(refs, target)
+        if (symbol == "trash") {
+            require(refs.none { fid(it.folder) == target }) { "Письмо уже в Удалённых. Для безвозвратного удаления используйте очистку папки." }
+            model("change", ids(refs).put("action", profile.action("delete")).put("movefile", target))
+        } else move(refs, target)
     }
-    fun spam(refs: List<MailRef>) { model("change", ids(refs).put("action", profile.action("spam"))) }
+    fun spam(refs: List<MailRef>) {
+        validateRefs(refs)
+        val target = folders().find { "spam" in it.attributes }?.name ?: throw WebMailException("Папка Спам недоступна")
+        model("change", ids(refs).put("action", profile.action("spam")).put("movefile", target).put("originalAction", "spam"))
+    }
     fun labels(): List<MailLabel> = (model("labels") as JSONObject).getJSONArray("labels").objects()
         .filter { it.optString("symbolicName").isBlank() }.map { MailLabel(it.getString("lid"), it.getString("name")) }
     fun applyLabel(refs: List<MailRef>, label: String, value: Boolean = true) {
@@ -238,7 +245,6 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
     fun clearFolder(folder: String) {
         val target = folders().find { it.name == folder } ?: throw WebMailException("Папка недоступна")
         require(target.attributes.any { it in listOf("trash", "spam") }) { "Безвозвратная очистка доступна только для Спама и Удалённых" }
-        refreshRequestKey()
         model("folderClear", JSONObject().put("fid", fid(folder)).put("method", profile.value("clearMethod")))
     }
 
@@ -287,7 +293,10 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
     }
 
     private fun subscriptionRequest(operation: String, body: JSONObject): JSONObject {
-        model("identity") // Validate the selected mailbox before a response without a UID is accepted.
+        if (operation == "subscriptionsUpdatePath") {
+            refreshRequestKey()
+            body.put("_ckey", requestKey)
+        } else model("identity") // Validate the mailbox before accepting a response without a UID.
         val path = profile.value(operation) + "?client_name=" + MailWebOrigin.encode(profile.value("subscriptionClientName")) +
             "&client_version=" + MailWebOrigin.encode(profile.value("subscriptionClientVersion")) +
             "&connection_id=" + MailWebOrigin.encode(connectionId) + "&uid=" + MailWebOrigin.encode(account.webUid)
@@ -308,7 +317,7 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
         return MailSubscriptions(read("active", false) + read("hidden", true), optin)
     }
     fun setSubscription(item: MailSubscription, hidden: Boolean, moveExisting: Boolean, optinEnabled: Boolean): MailSubscriptions {
-        subscriptionRequest("subscriptionsUpdatePath", JSONObject().put("optinEnabled", optinEnabled).put("_ckey", account.ckey)
+        subscriptionRequest("subscriptionsUpdatePath", JSONObject().put("optinEnabled", optinEnabled)
             .put("connectionId", connectionId).put("subscriptions", JSONArray().put(JSONObject().put("email", item.email)
                 .put("action", profile.action(if (hidden) "hideSubscription" else "activateSubscription")).put("moveExisting", moveExisting))))
         val refreshed = subscriptions()
@@ -336,7 +345,6 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
         val now = System.currentTimeMillis()
         require(draft.sendAt == 0L || draft.sendAt in (now + 1)..(now + 365L * 24 * 60 * 60 * 1000)) { "Выберите будущее время отправки в пределах года" }
         require(draft.replyReminderAt == 0L || draft.replyReminderAt > maxOf(now + 1000, draft.sendAt)) { "Напоминание должно быть позже отправки" }
-        refreshRequestKey(compose = true)
         val messageId = draft.messageId.ifBlank { (model("initCompose", compose = true) as JSONObject).getString("messageId") }
         val uploaded = mutableListOf<String>()
         var attachmentBytes = draft.attachments.filter { it.uri.isBlank() }.sumOf { it.size.toLong() }
@@ -345,6 +353,7 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
             require(bytes.size <= 20 * 1024 * 1024) { "Вложение больше 20 МБ" }
             attachmentBytes += bytes.size
             require(attachmentBytes <= 25 * 1024 * 1024) { "Общий размер вложений больше 25 МБ" }
+            refreshRequestKey(compose = true)
             val query = mapOf("_ckey" to requestKey, "_uid" to account.webUid, "_connection_id" to connectionId,
                 "_service" to profile.value("composeService"), "_version" to profile.value("composeVersion"), "_locale" to "ru")
                 .entries.joinToString("&") { MailWebOrigin.encode(it.key) + "=" + MailWebOrigin.encode(it.value) }
@@ -355,6 +364,9 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
         }
         val text = draft.body + if (signature.isBlank()) "" else "\n\n$signature"
         val html = if (draft.originalHtml != null && draft.body == draft.originalText && signature.isBlank()) draft.originalHtml else WebMailData.html(text)
+        // Reading files and uploading attachments may take long enough to age the
+        // compose key. Refresh before submission, outside the uncertain-send block.
+        refreshRequestKey(compose = true)
         val fields = linkedMapOf("to" to draft.to, "cc" to draft.cc, "bcc" to draft.bcc, "subj" to draft.subject,
             "from_mailbox" to account.email, "from_name" to "", "message_id" to messageId,
             "send" to html, "ttype" to "html",

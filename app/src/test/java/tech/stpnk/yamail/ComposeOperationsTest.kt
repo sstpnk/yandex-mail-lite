@@ -28,6 +28,10 @@ class ComposeOperationsTest {
         var messagePinned = false
         var acceptSignatureUpdate = true
         var renumberSignatures = false
+        var rotatingKeys = false
+        var identityCount = 0
+        var failIdentityAt = Int.MAX_VALUE
+        val uploadPaths = mutableListOf<String>()
         var signs = JSONArray().put(JSONObject().put("_idx", 4).put("text", "<div>First</div>").put("isDefault", true).put("emails", JSONArray().put("a@example.invalid")))
             .put(JSONObject().put("_idx", 8).put("text", "<div>Second</div>").put("isDefault", false).put("emails", JSONArray().put("other@example.invalid")))
         override fun post(path: String, json: JSONObject): JSONObject {
@@ -46,7 +50,11 @@ class ComposeOperationsTest {
                         }
                         JSONObject()
                     }
-                    "identity" -> JSONObject().put("uid", if (wrongIdentity) "2" else "1").put("ckey", if (path == "/compose-models") "compose-key" else "mail-key")
+                    "identity" -> {
+                        identityCount++
+                        JSONObject().put("uid", if (wrongIdentity) "2" else "1").put("ckey",
+                            if (rotatingKeys) "current-$identityCount" else if (path == "/compose-models") "compose-key" else "mail-key")
+                    }
                     "initCompose" -> JSONObject().put("messageId", "new-message-id")
                     "body" -> JSONObject().put("info", JSONObject().put("message-id", "saved-message-id")
                         .put("field", JSONArray().put(JSONObject().put("type", "to").put("email", "to@example.invalid"))))
@@ -61,7 +69,7 @@ class ComposeOperationsTest {
                         .put(JSONObject().put("fid", "trash").put("symbol", "trash")).put(JSONObject().put("fid", "spam").put("symbol", "spam")))
                     else -> JSONObject()
                 }
-                models.put(JSONObject().put("name", name).put("status", if (failModel == name) "error" else "ok").put("data", data))
+                models.put(JSONObject().put("name", name).put("status", if (failModel == name || (name == "identity" && identityCount == failIdentityAt)) "error" else "ok").put("data", data))
             }
             return JSONObject().put("uid", "1").put("models", models)
         }
@@ -71,12 +79,13 @@ class ComposeOperationsTest {
             if (deniedForm) return JSONObject().put("status", "error")
             if (missingConfirmation) return JSONObject().put("status", "ok")
             val parts = JSONArray()
-            if (fields["att_ids"].orEmpty().isNotBlank() || fields["parts"].orEmpty().isNotBlank())
-                parts.put(JSONObject().put("name", "saved.txt").put("hid", "1.2").put("type", "text").put("subtype", "plain").put("length", 3))
+            val count = fields["att_ids"].orEmpty().split(',').count { it.isNotBlank() } + fields["parts"].orEmpty().split(',').count { it.isNotBlank() }
+            repeat(count) { parts.put(JSONObject().put("name", "saved.txt").put("hid", "1.${it + 2}").put("type", "text").put("subtype", "plain").put("length", 3)) }
             return JSONObject().put("status", "ok").apply { if (!omitStoredMid) put("storedmid", "saved-mid") }.put("message_id", "saved-message-id")
                 .put("attachment", parts).put("\$sendbernar", JSONObject().put("status", "ok"))
         }
         override fun upload(path: String, name: String, type: String, bytes: ByteArray): JSONObject {
+            uploadPaths.add(path)
             uploads.add(path to bytes)
             return if (uploadAccepted) JSONObject().put("write_attachment", JSONObject().put("id", "uploaded-id")) else JSONObject()
         }
@@ -86,12 +95,31 @@ class ComposeOperationsTest {
     private val draft = ComposeDraft(to = "to@example.invalid", subject = "Subject", body = "Text")
     @Test fun sendRefreshesComposerKeyAndUsesTheComposerContext() {
         val t = Transport(); repository(t).send(draft, "Signature")
-        assertEquals(listOf("/compose-models", "/compose-models"), t.requests.map { it.first })
-        assertFalse(t.requests.first().second.has("_ckey")); assertEquals("compose-key", t.requests.last().second.getString("_ckey"))
+        assertEquals(listOf("/compose-models", "/compose-models", "/compose-models"), t.requests.map { it.first })
+        assertFalse(t.requests.first().second.has("_ckey")); assertFalse(t.requests.last().second.has("_ckey"))
+        assertEquals("compose-key", t.requests[1].second.getString("_ckey"))
         assertTrue(t.requests.all { it.second.getString("_service") == "COMPOSER" })
         val sent = t.forms.single(); assertEquals("/send", sent.first)
         assertEquals("compose-key", sent.second["_ckey"]); assertEquals("", sent.second["nosend"])
         assertTrue(sent.second.getValue("send").contains("Signature"))
+    }
+    @Test fun eachUploadAndFinalSendOrSaveUseAKeyRefreshedAfterPriorWork() {
+        for (save in listOf(false, true)) for (existing in listOf(false, true)) {
+            val t = Transport().apply { rotatingKeys = true }
+            val current = draft.copy(messageId = if (existing) "existing-id" else "", attachments = listOf(
+                OutgoingAttachment("a.txt", "text/plain", 3, "content://a"), OutgoingAttachment("b.txt", "text/plain", 3, "content://b")))
+            if (save) repository(t).saveServerDraft(current, "") else repository(t).send(current, "")
+            val offset = if (existing) 0 else 1
+            assertEquals(2, t.uploadPaths.size)
+            t.uploadPaths.forEachIndexed { index, path -> assertTrue(path.contains("_ckey=current-${offset + index + 1}")) }
+            assertEquals("current-${offset + 3}", t.forms.single().second["_ckey"])
+        }
+    }
+    @Test fun lateRefreshFailureLeavesSubmissionUnstarted() {
+        val t = Transport().apply { failIdentityAt = 2 }; var marked = false
+        val current = draft.copy(messageId = "existing-id", attachments = listOf(OutgoingAttachment("a.txt", "text/plain", 3, "content://a")))
+        try { repository(t).send(current, "") { marked = true }; fail() } catch (_: WebMailException) { }
+        assertEquals(1, t.uploads.size); assertTrue(t.forms.isEmpty()); assertFalse(marked)
     }
     @Test fun preparationFailureNeverPostsAPossibleMessageOrCallsTheSubmissionMarker() {
         for (stage in listOf("identity", "initCompose")) {
@@ -199,6 +227,14 @@ class ComposeOperationsTest {
         assertEquals(1, repo.suggestContacts("Contact").size)
         params = t.requests.last().second.getJSONArray("models").getJSONObject(0).getJSONObject("params")
         assertEquals("Contact", params.getString("q")); assertEquals("on", params.getString("useAbook")); assertFalse(params.has("popular"))
+    }
+    @Test fun contactLookupUsesAFreshComposerKeyInsteadOfTheStoredMailKey() {
+        val t = Transport(); repository(t).suggestContacts("Contact")
+        assertFalse(t.requests.first().second.has("_ckey"))
+        val request = t.requests.last()
+        assertEquals("/compose-models", request.first); assertEquals("compose-key", request.second.getString("_ckey"))
+        assertEquals("COMPOSER", request.second.getString("_service"))
+        assertEquals("contactSuggest", request.second.getJSONArray("models").getJSONObject(0).getString("name"))
     }
     @Test fun uploadCompletesBeforeSubmissionAndItsIdIsAttached() {
         val t = Transport(); val bytes = byteArrayOf(5, 6, 7)

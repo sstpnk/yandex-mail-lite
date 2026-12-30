@@ -17,11 +17,12 @@ class MailOperationsTest {
         var hidden = false
         var acceptUpdate = true
         var wrongUid = false
+        var missingKey = false
         var error = false
         override fun post(path: String, json: JSONObject): JSONObject {
             requests.add(path to json)
             if (path.startsWith("/update")) {
-                if (error) return JSONObject().put("error", "denied")
+                if (error || json.optString("_ckey") != "fresh-key") return JSONObject().put("error", "denied")
                 if (acceptUpdate) hidden = json.getJSONArray("subscriptions").getJSONObject(0).getString("action") == "hide"
                 return JSONObject().put("result", JSONObject())
             }
@@ -33,7 +34,7 @@ class MailOperationsTest {
             }
             val name = json.getJSONArray("models").getJSONObject(0).getString("name")
             val data = when (name) {
-                "identity" -> JSONObject().put("uid", if (wrongUid) "2" else "1").put("ckey", "fresh-key")
+                "identity" -> JSONObject().put("uid", if (wrongUid) "2" else "1").apply { if (!missingKey) put("ckey", "fresh-key") }
                 "settings" -> JSONObject().put("isOptinSubsEnabled", true)
                 "folders" -> JSONObject().put("folders", JSONArray().put(JSONObject().put("fid", "in").put("symbol", "inbox")))
                 "archiveCreate" -> JSONObject().put("fid", "archive-id")
@@ -56,7 +57,7 @@ class MailOperationsTest {
     }
     @Test fun archiveCreatesMissingFolderBeforeMovingMessages() {
         val transport = Transport(); MailRepository(account, profile, transport).moveTo(refs, "archive")
-        assertEquals(listOf("folders", "archiveCreate", "change"), transport.requests.map { it.second.getJSONArray("models").getJSONObject(0).getString("name") })
+        assertEquals(listOf("folders", "identity", "archiveCreate", "identity", "change"), transport.requests.map { it.second.getJSONArray("models").getJSONObject(0).getString("name") })
         assertEquals("archive-id", transport.requests.last().second.getJSONArray("models").getJSONObject(0).getJSONObject("params").getString("movefile"))
     }
     @Test fun foreignAccountCannotCreateArchiveAsASideEffect() {
@@ -73,7 +74,17 @@ class MailOperationsTest {
         val request = transport.requests.single { it.first.startsWith("/update") }
         assertTrue(request.first.contains("uid=1")); assertTrue(request.second.getBoolean("optinEnabled"))
         assertFalse(request.second.getJSONArray("subscriptions").getJSONObject(0).getBoolean("moveExisting"))
-        assertEquals("key", request.second.getString("_ckey"))
+        assertEquals("fresh-key", request.second.getString("_ckey"))
+    }
+    @Test fun subscriptionUpdateStopsBeforePostingWhenIdentityOrFreshKeyIsMissing() {
+        for (wrong in listOf(false, true)) {
+            val t = Transport(); val repository = MailRepository(account, profile, t)
+            val catalog = repository.subscriptions()
+            if (wrong) t.wrongUid = true else t.missingKey = true
+            try { repository.setSubscription(catalog.items.single(), true, false, true); fail() }
+            catch (_: WebSessionRequiredException) { }
+            assertFalse(t.requests.any { it.first.startsWith("/update") })
+        }
     }
     @Test(expected = WebMailException::class) fun unconfirmedSubscriptionUpdateIsNotSuccess() {
         val transport = Transport().apply { acceptUpdate = false }; val repository = MailRepository(account, profile, transport)

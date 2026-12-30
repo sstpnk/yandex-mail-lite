@@ -133,7 +133,7 @@ class WebMailRepositoryTest {
         val transport = Transport().apply { data = JSONObject().put("error", "denied") }
         try { MailRepository(account, profile, transport).flag(MailRef("in", "id"), MailFlag.IMPORTANT, true); fail() }
         catch (_: WebMailException) { }
-        assertEquals(1, transport.calls)
+        assertEquals(2, transport.calls)
     }
     @Test fun accountMismatchFailsBeforeDisplayingDataOrSavingCookies() {
         val transport = Transport().apply { uid = "2" }
@@ -180,7 +180,7 @@ class WebMailRepositoryTest {
         MailRepository(account, profile, transport).send(ComposeDraft(to = "recipient@example.invalid", body = "<private>"), "signature")
         assertEquals("fresh-message-id", transport.fields["message_id"]); assertEquals("", transport.fields["nosend"])
         assertEquals("person@example.invalid", transport.fields["from_mailbox"])
-        assertTrue(transport.fields.getValue("send").contains("&lt;private&gt;")); assertEquals(3, transport.calls)
+        assertTrue(transport.fields.getValue("send").contains("&lt;private&gt;")); assertEquals(4, transport.calls)
     }
     @Test fun summaryKeepsStringIdsSnippetsAndUnreadState() {
         val message = JSONObject().put("mid", "thread-id").put("last_mid", "message-id").put("fid", "in")

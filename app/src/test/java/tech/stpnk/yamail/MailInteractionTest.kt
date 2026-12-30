@@ -35,6 +35,7 @@ class InteractionActivity : MainActivity() {
         val localDrafts = java.util.concurrent.ConcurrentHashMap<String, ComposeDraft>()
         val savedForms = CopyOnWriteArrayList<Map<String, String>>()
         var failDraftSave = false
+        var rejectDelete = false
         var translationGate: java.util.concurrent.CountDownLatch? = null
     }
     override fun availableAccounts() = accounts
@@ -56,7 +57,7 @@ class InteractionActivity : MainActivity() {
     override fun repository(selected: MailAccount): MailRepository {
         val profile = WebProfile(JSONObject().put("modelsPath", "/test").put("service", "WEB").put("version", "1")
             .put("composeModelsPath", "/compose").put("composeService", "COMPOSER").put("composeVersion", "1").put("savePath", "/save")
-            .put("actions", JSONObject().put("read", "read").put("unread", "unread"))
+            .put("actions", JSONObject().put("read", "read").put("unread", "unread").put("move", "move").put("delete", "delete").put("spam", "spam"))
             .put("pinnedSymbol", "pin").put("clearMethod", "purge")
             .put("models", JSONObject().apply { listOf("folders", "messages", "change", "identity", "initCompose", "message", "body", "labels", "label", "unlabel", "folderClear", "translationLanguages").forEach { put(it, it) } }))
         val transport = object : MailTransport {
@@ -89,7 +90,8 @@ class InteractionActivity : MainActivity() {
                         }
                         else -> JSONObject().put("result", "ok")
                     }
-                    responseModels.put(JSONObject().put("name", name).put("status", "ok").put("data", data))
+                    val refused = name == "change" && (json.optString("_ckey") != "fresh-key" || (params.optString("action") == "delete" && rejectDelete))
+                    responseModels.put(JSONObject().put("name", name).put("status", if (refused) "error" else "ok").put("data", data))
                 }
                 return JSONObject().put("uid", selected.webUid).put("models", responseModels)
             }
@@ -116,6 +118,7 @@ class MailInteractionTest {
         InteractionActivity.translationCalls.clear(); InteractionActivity.translationFailure = false; InteractionActivity.languageFailure = false; InteractionActivity.translationGate = null
         InteractionActivity.syncSchedules = 0
         InteractionActivity.localDrafts.clear(); InteractionActivity.savedForms.clear(); InteractionActivity.failDraftSave = false
+        InteractionActivity.rejectDelete = false
         controller = Robolectric.buildActivity(InteractionActivity::class.java).setup(); activity = controller.get()
         await { rows().size == 30 }
     }
@@ -276,6 +279,24 @@ class MailInteractionTest {
         await { InteractionActivity.requests.any { it.second == "change" } && views().none { it.contentDescription == "Выбрано" } }
         val request = InteractionActivity.requests.single { it.second == "change" }
         assertEquals("a", request.first); assertEquals(2, request.third.getJSONArray("mids").length())
+    }
+    @Test fun readerDeletionUsesTheDeleteCommandAndFreshKeyThenReturnsToInbox() {
+        rows().first().performClick(); await { views().filterIsInstance<android.webkit.WebView>().isNotEmpty() }
+        icon("Действия").performClick(); views().first { it.contentDescription == "Удалить" }.performClick()
+        await { views().any { it.contentDescription == "Написать" } }
+        val deletion = InteractionActivity.requests.single { it.second == "change" && it.third.optString("action") == "delete" }
+        assertEquals("a", deletion.first); assertEquals("trash", deletion.third.getString("movefile"))
+        assertEquals("m-0", deletion.third.getJSONArray("mids").getString(0))
+        assertFalse(rows().any { (it.tag as MailRef).mid == "m-0" })
+    }
+    @Test fun serverRefusalKeepsTheReaderAndDoesNotRetryDeletion() {
+        InteractionActivity.rejectDelete = true
+        rows().first().performClick(); await { views().filterIsInstance<android.webkit.WebView>().isNotEmpty() }
+        icon("Действия").performClick(); views().first { it.contentDescription == "Удалить" }.performClick()
+        await { views().filterIsInstance<TextView>().any { it.text.toString().contains("Веб-почта отклонила изменение письма") } }
+        assertTrue(views().filterIsInstance<android.webkit.WebView>().isNotEmpty())
+        assertTrue(views().filterIsInstance<TextView>().any { it.text == "Reader subject" })
+        assertEquals(1, InteractionActivity.requests.count { it.second == "change" && it.third.optString("action") == "delete" })
     }
     @Test fun externalImagesDefaultOnAndTheirGlobalChoiceSurvivesReopeningAndRestart() {
         rows().first().performClick()
