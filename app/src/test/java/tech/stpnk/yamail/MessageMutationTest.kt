@@ -72,7 +72,7 @@ class MessageMutationTest {
             val t = Transport(); operation(MailRepository(account, profile, t), refs)
             val request = t.named(name).single(); assertEquals("fresh-${t.refreshes}", request.getString("_ckey"))
             val params = request.getJSONArray("models").getJSONObject(0).getJSONObject("params")
-            assertEquals("thread", params.getJSONArray("tids").getString(0))
+            assertEquals(if (name == "change") "tthread" else "thread", params.getJSONArray("tids").getString(0))
             assertEquals("single", params.getJSONArray(if (name == "change") "mids" else "ids").getString(0))
             assertEquals(1, params.getJSONArray(if (name == "change") "mids" else "ids").length())
             if (params.optString("action") == "spam") {
@@ -85,6 +85,27 @@ class MessageMutationTest {
         assertEquals("fresh-1", t.named("archiveCreate").single().getString("_ckey"))
         assertEquals("fresh-2", t.named("change").single().getString("_ckey"))
         assertEquals("new-archive", t.named("change").single().getJSONArray("models").getJSONObject(0).getJSONObject("params").getString("movefile"))
+    }
+    @Test fun readUnreadArchiveSpamAndBulkDeleteUsePrefixedThreadIds() {
+        val threads = listOf(MailRef("in", "last-a", "a", "123456"), MailRef("in", "last-b", "a", "987654"))
+        val operations: List<(MailRepository) -> Unit> = listOf(
+            { it.flag(threads, MailFlag.READ, true) }, { it.flag(threads, MailFlag.READ, false) },
+            { it.moveTo(threads, "archive") }, { it.spam(threads) }, { it.moveTo(threads, "trash") })
+        for (operation in operations) {
+            val transport = Transport(); operation(MailRepository(account, profile, transport))
+            val params = transport.named("change").single().getJSONArray("models").getJSONObject(0).getJSONObject("params")
+            assertEquals(listOf("t123456", "t987654"), params.getJSONArray("tids").let { values -> (0 until values.length()).map(values::getString) })
+            assertEquals(0, params.getJSONArray("mids").length())
+        }
+    }
+    @Test fun pinAndUnpinKeepBareThreadIdsForTheLabelEndpoint() {
+        for (value in listOf(true, false)) {
+            val transport = Transport()
+            MailRepository(account, profile, transport).pin(listOf(MailRef("in", "last", "a", "123456")), value)
+            val params = transport.named(if (value) "label" else "unlabel").single().getJSONArray("models").getJSONObject(0).getJSONObject("params")
+            assertEquals("123456", params.getJSONArray("tids").getString(0))
+            assertEquals(0, params.getJSONArray("ids").length())
+        }
     }
     @Test fun badIdentityOrMissingKeyPreventsEveryMutation() {
         for (badUid in listOf(false, true)) for ((_, operation) in operations()) {

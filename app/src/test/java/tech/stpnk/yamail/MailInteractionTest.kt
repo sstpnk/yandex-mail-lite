@@ -280,6 +280,13 @@ class MailInteractionTest {
         val request = InteractionActivity.requests.single { it.second == "change" }
         assertEquals("a", request.first); assertEquals(2, request.third.getJSONArray("mids").length())
     }
+    @Test fun trashLoadsIndividualMessagesRatherThanEmptyThreadGroups() {
+        icon("Открыть меню").performClick()
+        (views().filterIsInstance<TextView>().first { it.text == "Удалённые" }.parent as View).performClick()
+        await { InteractionActivity.requests.any { it.second == "messages" && it.third.optString("fid") == "trash" } }
+        val params = InteractionActivity.requests.last { it.second == "messages" && it.third.optString("fid") == "trash" }.third
+        assertFalse(params.has("threaded"))
+    }
     @Test fun readerDeletionUsesTheDeleteCommandAndFreshKeyThenReturnsToInbox() {
         rows().first().performClick(); await { views().filterIsInstance<android.webkit.WebView>().isNotEmpty() }
         icon("Действия").performClick(); views().first { it.contentDescription == "Удалить" }.performClick()
@@ -379,6 +386,7 @@ class MailInteractionTest {
         dialog.updateDate(2026, 11, 25); dialog.getButton(DatePickerDialog.BUTTON_POSITIVE).performClick()
         await { rows().size == 1 }
         assertEquals("date-begin:2026-12-25 date-end:2026-12-25", InteractionActivity.requests.last { it.second == "messages" }.third.getString("request"))
+        assertFalse(InteractionActivity.requests.last { it.second == "messages" }.third.has("threaded"))
     }
     @Test fun nearEndLoadsOneNextPageWithoutButtons() {
         val root = activity.findViewById<View>(android.R.id.content)

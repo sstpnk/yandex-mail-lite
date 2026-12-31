@@ -162,6 +162,12 @@ class WebMailRepositoryTest {
         assertEquals("yes", params.getString("has_attachments"))
         assertEquals("in", params.getString("search_fid"))
     }
+    @Test fun individualFolderPagesOmitThreadGroupingAndKeepTheirCursor() {
+        val transport = Transport()
+        MailRepository(account, profile, transport).messages("junk", offset = 30, threaded = false)
+        val params = transport.lastRequest.getJSONArray("models").getJSONObject(0).getJSONObject("params")
+        assertFalse(params.has("threaded")); assertEquals("junk", params.getString("fid")); assertEquals(30, params.getInt("first"))
+    }
     @Test fun accountHeaderUsesServerNameAndPortrait() {
         val address = "\"Account Name\" <person@example.invalid>"
         val transport = Transport().apply {

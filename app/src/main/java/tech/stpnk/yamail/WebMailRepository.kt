@@ -110,9 +110,9 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
 
     private fun fid(folder: String) = if (folder == "INBOX") account.inboxFid else folder
     fun messages(folder: String, offset: Int = 0, query: String = "", unread: Boolean = false, important: Boolean = false,
-                 category: String = "", attachments: Boolean = false, pinned: Boolean = false): MailPage {
+                 category: String = "", attachments: Boolean = false, pinned: Boolean = false, threaded: Boolean = true): MailPage {
         val params = JSONObject().put("first", offset).put("mcount", 30)
-        params.put("threaded", "yes")
+        if (threaded) params.put("threaded", "yes")
         if (category.isNotBlank()) params.put("tab", profile.category(category))
         else if (!pinned) params.put(if (query.isNotBlank() || unread || attachments) "search_fid" else "fid", fid(folder))
         if (query.isNotBlank() || unread) params.put("request", query)
@@ -197,7 +197,9 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
     private fun ids(refs: List<MailRef>, labels: Boolean = false): JSONObject {
         validateRefs(refs)
         return JSONObject().put(if (labels) "ids" else "mids", JSONArray(refs.filter { it.threadId.isBlank() }.map { it.mid }.distinct()))
-            .put("tids", JSONArray(refs.map { it.threadId }.filter { it.isNotBlank() }.distinct()))
+            // Message changes use the list's t-prefixed ID, while label changes
+            // and thread reads use the numeric thread ID kept in MailRef.
+            .put("tids", JSONArray(refs.map { it.threadId }.filter { it.isNotBlank() }.distinct().map { if (labels) it else "t$it" }))
     }
     fun move(ref: MailRef, target: String) = move(listOf(ref), target)
     fun move(refs: List<MailRef>, target: String) {

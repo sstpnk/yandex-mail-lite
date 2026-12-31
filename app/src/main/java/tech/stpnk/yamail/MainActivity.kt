@@ -374,9 +374,11 @@ open class MainActivity : ComponentActivity() {
         }
         status.text = "Загрузка писем…"; loadingPage = true
         val target = folder; val search = query; val currentFilter = filter; val combined = unified
+        val threaded = search.isBlank() && (combined || folders.firstOrNull { it.name == target }?.attributes
+            ?.none { it in listOf("trash", "spam", "draft", "drafts", "outbox") } != false)
         val sources = if (combined) availableAccounts().filter { it.hasWebSession } else listOf(currentAccount)
         val nextFeed = MailFeed(sources) { owner, offset -> repository(owner).messages(if (combined) "INBOX" else target, offset, search,
-            currentFilter == "unread", currentFilter == "important", currentFilter.takeIf { it == "news" || it == "social" }.orEmpty(), currentFilter == "attachments", currentFilter == "pinned") }
+            currentFilter == "unread", currentFilter == "important", currentFilter.takeIf { it == "news" || it == "social" }.orEmpty(), currentFilter == "attachments", currentFilter == "pinned", threaded) }
         feed = nextFeed
         task({ (if (combined) folders else repository(currentAccount).folders()) to nextFeed.next() }, { (items, result) ->
             folders = items; page = result; loadingPage = false; showFeedStatus(nextFeed); renderMessages()
