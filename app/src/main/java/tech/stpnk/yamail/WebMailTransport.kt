@@ -56,7 +56,8 @@ object MailWebOrigin {
     fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 }
 
-class BrowserMailTransport(private val account: MailAccount, private val storage: MailStorage) : MailTransport {
+class BrowserMailTransport(private val account: MailAccount, private val storage: MailStorage,
+                           private val connect: (URL) -> HttpsURLConnection = { it.openConnection() as HttpsURLConnection }) : MailTransport {
     override var cookies: String = account.cookies
         private set
 
@@ -83,40 +84,71 @@ class BrowserMailTransport(private val account: MailAccount, private val storage
     }
 
     private fun request(path: String, bytes: ByteArray?, type: String, limit: Int): ByteArray {
-        val connection = URL(MailWebOrigin.relative(path)).openConnection() as HttpsURLConnection
-        try {
-            connection.instanceFollowRedirects = false; connection.connectTimeout = 15000; connection.readTimeout = 25000
-            require(!cookies.contains('\r') && !cookies.contains('\n'))
-            connection.setRequestProperty("Cookie", cookies)
-            connection.setRequestProperty("Origin", MailWebOrigin.BASE)
-            connection.setRequestProperty("Referer", MailWebOrigin.INBOX)
-            connection.setRequestProperty("Accept", "application/json, */*")
-            if (account.userAgent.isNotBlank()) connection.setRequestProperty("User-Agent", account.userAgent)
-            if (bytes != null) {
-                connection.requestMethod = "POST"; connection.doOutput = true
-                connection.setRequestProperty("Content-Type", if (type.startsWith("multipart/")) type else "$type; charset=utf-8")
-                connection.setFixedLengthStreamingMode(bytes.size); connection.outputStream.use { it.write(bytes) }
-            }
-            val status = connection.responseCode
-            if (status in listOf(301, 302, 303, 307, 308, 401, 403)) throw WebSessionRequiredException()
-            if (status != 200) throw WebMailException("Веб-почта временно недоступна (HTTP $status)")
-            val renewed = connection.headerFields.filterKeys { it.equals("Set-Cookie", true) }.values.flatten()
-            cookies = mergeCookies(cookies, renewed)
-            return connection.inputStream.use { stream ->
-                val result = ByteArrayOutputStream()
-                val buffer = ByteArray(16384)
-                while (true) {
-                    val count = stream.read(buffer)
-                    if (count < 0) break
-                    if (result.size() + count > limit) throw WebMailException("Ответ или вложение превышает допустимый размер")
-                    result.write(buffer, 0, count)
+        var url = URL(MailWebOrigin.relative(path))
+        val attachment = bytes == null && url.path.startsWith("/message_part/")
+        for (redirects in 0..3) {
+            val mailOrigin = MailWebOrigin.isMail(url.toString())
+            val connection = connect(url)
+            try {
+                connection.instanceFollowRedirects = false; connection.connectTimeout = 15000; connection.readTimeout = 25000
+                require(!cookies.contains('\r') && !cookies.contains('\n'))
+                // Signed attachment URLs authenticate themselves. Never forward the
+                // mailbox session to the attachment host (or accept its cookies).
+                if (mailOrigin) connection.setRequestProperty("Cookie", cookies)
+                connection.setRequestProperty("Origin", MailWebOrigin.BASE)
+                connection.setRequestProperty("Referer", MailWebOrigin.INBOX)
+                connection.setRequestProperty("Accept", "application/json, */*")
+                if (account.userAgent.isNotBlank()) connection.setRequestProperty("User-Agent", account.userAgent)
+                if (bytes != null) {
+                    connection.requestMethod = "POST"; connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", if (type.startsWith("multipart/")) type else "$type; charset=utf-8")
+                    connection.setFixedLengthStreamingMode(bytes.size); connection.outputStream.use { it.write(bytes) }
                 }
-                result.toByteArray()
-            }
-        } finally { connection.disconnect() }
+                val status = connection.responseCode
+                if (mailOrigin) {
+                    val renewed = connection.headerFields.filterKeys { it.equals("Set-Cookie", true) }.values.flatten()
+                    cookies = mergeCookies(cookies, renewed)
+                }
+                if (status in listOf(301, 302, 303, 307, 308)) {
+                    val target = attachmentRedirect(url, connection.getHeaderField("Location"))
+                    if (!attachment || target == null) throw WebSessionRequiredException()
+                    if (redirects == 3) throw WebMailException("Слишком много перенаправлений при загрузке вложения")
+                    url = target
+                    continue
+                }
+                if (status in listOf(401, 403)) {
+                    if (mailOrigin) throw WebSessionRequiredException()
+                    throw WebMailException("Сервер отклонил загрузку вложения (HTTP $status)")
+                }
+                if (status != 200) throw WebMailException("Веб-почта временно недоступна (HTTP $status)")
+                return connection.inputStream.use { stream ->
+                    val result = ByteArrayOutputStream()
+                    val buffer = ByteArray(16384)
+                    while (true) {
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        if (result.size() + count > limit) throw WebMailException("Ответ или вложение превышает допустимый размер")
+                        result.write(buffer, 0, count)
+                    }
+                    result.toByteArray()
+                }
+            } finally { connection.disconnect() }
+        }
+        throw WebMailException("Не удалось загрузить вложение")
     }
 
     companion object {
+        internal fun attachmentRedirect(source: URL, location: String?): URL? {
+            if (location.isNullOrBlank()) return null
+            return try {
+                val target = source.toURI().resolve(location)
+                if (target.scheme != "https" || target.rawUserInfo != null || target.port !in listOf(-1, 443) || target.rawFragment != null ||
+                    target.path.orEmpty().split('/').any { it == "." || it == ".." }) null
+                else if ((target.host == "webattach.mail.yandex.net" && target.path.startsWith("/message_part_real/")) ||
+                    (target.host == "mail.yandex.ru" && target.path.startsWith("/message_part/"))) target.toURL() else null
+            } catch (_: Exception) { null }
+        }
+
         internal fun mergeCookies(previous: String, headers: List<String>): String {
             val values = linkedMapOf<String, String>()
             previous.split(';').forEach { item ->
