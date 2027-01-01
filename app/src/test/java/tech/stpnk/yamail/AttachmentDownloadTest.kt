@@ -20,13 +20,14 @@ class AttachmentDownloadTest {
     private class Response(url: URL, private val status: Int, private val location: String? = null,
                            private val payload: ByteArray = byteArrayOf(), private val cookie: String? = null) : HttpsURLConnection(url) {
         val sent = mutableMapOf<String, String>()
+        val output = ByteArrayOutputStream()
         var closed = false
         override fun setRequestProperty(key: String, value: String) { sent[key] = value }
         override fun getResponseCode() = status
         override fun getHeaderField(name: String): String? = if (name == "Location") location else null
         override fun getHeaderFields(): Map<String, List<String>> = cookie?.let { mapOf("Set-Cookie" to listOf(it)) } ?: emptyMap()
         override fun getInputStream() = ByteArrayInputStream(payload)
-        override fun getOutputStream() = ByteArrayOutputStream()
+        override fun getOutputStream() = output
         override fun disconnect() { closed = true }
         override fun connect() {}
         override fun usingProxy() = false
@@ -39,6 +40,14 @@ class AttachmentDownloadTest {
     private fun transport(open: (URL) -> HttpsURLConnection) = BrowserMailTransport(
         MailAccount("test", "qa@example.invalid", "session=private", "1", "key"),
         MailStorage(RuntimeEnvironment.getApplication()), open)
+
+    @Test fun outgoingFormPreservesRepeatedAttachmentFieldsAndEscapesEachValue() {
+        lateinit var response: Response
+        val client = transport { url -> Response(url, 200, payload = "{\"status\":\"ok\"}".toByteArray()).also { response = it } }
+        client.form("/send", listOf("att_ids" to "one+id", "att_ids" to "two&id", "parts" to "1.1", "parts" to "1.2", "send" to "a & b"))
+        assertEquals("att_ids=one%2Bid&att_ids=two%26id&parts=1.1&parts=1.2&send=a+%26+b", response.output.toString("UTF-8"))
+        assertEquals("application/x-www-form-urlencoded; charset=utf-8", response.sent["Content-Type"])
+    }
 
     @Test fun signedDownloadPreservesBytesWithoutForwardingMailboxCookies() {
         val bytes = ByteArray(2452) { (it % 251).toByte() }

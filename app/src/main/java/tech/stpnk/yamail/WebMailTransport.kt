@@ -36,6 +36,10 @@ interface MailTransport {
     val cookies: String
     fun post(path: String, json: JSONObject): JSONObject
     fun form(path: String, fields: Map<String, String>): JSONObject
+    fun form(path: String, fields: List<Pair<String, String>>): JSONObject {
+        require(fields.map { it.first }.distinct().size == fields.size) { "Повторяющиеся поля формы не поддерживаются транспортом" }
+        return form(path, fields.toMap())
+    }
     fun download(path: String): ByteArray
     fun upload(path: String, name: String, type: String, bytes: ByteArray): JSONObject = throw WebMailException("Загрузка вложений недоступна")
     fun validated(uid: String) {}
@@ -63,8 +67,9 @@ class BrowserMailTransport(private val account: MailAccount, private val storage
 
     override fun validated(uid: String) { storage.refreshCookies(account.id, uid, cookies) }
     override fun post(path: String, json: JSONObject): JSONObject = requestJson(path, json.toString().toByteArray(Charsets.UTF_8), "application/json")
-    override fun form(path: String, fields: Map<String, String>): JSONObject = requestJson(path,
-        fields.entries.joinToString("&") { MailWebOrigin.encode(it.key) + "=" + MailWebOrigin.encode(it.value) }.toByteArray(Charsets.UTF_8), "application/x-www-form-urlencoded")
+    override fun form(path: String, fields: Map<String, String>): JSONObject = form(path, fields.toList())
+    override fun form(path: String, fields: List<Pair<String, String>>): JSONObject = requestJson(path,
+        fields.joinToString("&") { (key, value) -> MailWebOrigin.encode(key) + "=" + MailWebOrigin.encode(value) }.toByteArray(Charsets.UTF_8), "application/x-www-form-urlencoded")
     override fun download(path: String): ByteArray = request(path, null, "", 20 * 1024 * 1024)
     override fun upload(path: String, name: String, type: String, bytes: ByteArray): JSONObject {
         val boundary = "YaMail" + java.util.UUID.randomUUID().toString().replace("-", "")

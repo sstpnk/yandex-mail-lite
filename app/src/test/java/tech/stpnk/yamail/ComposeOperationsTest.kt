@@ -17,11 +17,13 @@ class ComposeOperationsTest {
         override val cookies = "synthetic=value"
         val requests = mutableListOf<Pair<String, JSONObject>>()
         val forms = mutableListOf<Pair<String, Map<String, String>>>()
+        val repeatedForms = mutableListOf<List<Pair<String, String>>>()
         val uploads = mutableListOf<Pair<String, ByteArray>>()
         var failModel = ""
         var wrongIdentity = false
         var brokenForm = false
         var deniedForm = false
+        var illegalForm = false
         var missingConfirmation = false
         var omitStoredMid = false
         var uploadAccepted = true
@@ -31,6 +33,7 @@ class ComposeOperationsTest {
         var rotatingKeys = false
         var identityCount = 0
         var failIdentityAt = Int.MAX_VALUE
+        var threadRows = 1
         val uploadPaths = mutableListOf<String>()
         var signs = JSONArray().put(JSONObject().put("_idx", 4).put("text", "<div>First</div>").put("isDefault", true).put("emails", JSONArray().put("a@example.invalid")))
             .put(JSONObject().put("_idx", 8).put("text", "<div>Second</div>").put("isDefault", false).put("emails", JSONArray().put("other@example.invalid")))
@@ -60,8 +63,8 @@ class ComposeOperationsTest {
                         .put("field", JSONArray().put(JSONObject().put("type", "to").put("email", "to@example.invalid"))))
                         .put("body", JSONArray().put(JSONObject().put("subtype", "plain").put("content", "Saved text")))
                         .put("attachment", JSONArray().put(JSONObject().put("name", "saved.txt").put("hid", "1.1").put("type", "text").put("subtype", "plain").put("length", 3)))
-                    "messages" -> JSONObject().put("messages", JSONArray().put(JSONObject().put("fid", "other-folder").put("mid", "member")
-                        .put("date", JSONObject().put("timestamp", 1797709860000L))))
+                    "messages" -> JSONObject().put("messages", JSONArray((0 until threadRows).map { JSONObject().put("fid", "other-folder").put("mid", if (it == 0) "member" else "member-$it")
+                        .put("date", JSONObject().put("timestamp", 1797709860000L)) }))
                         .put("details", JSONObject().put("has-more-pages", true))
                     "labels" -> JSONObject().put("labels", JSONArray().put(JSONObject().put("lid", "pinned-id").put("symbolicName", "pin")))
                     "message" -> JSONObject().put("subject", "Existing draft").put("lid", if (messagePinned) JSONArray().put("pinned-id") else JSONArray())
@@ -73,13 +76,17 @@ class ComposeOperationsTest {
             }
             return JSONObject().put("uid", "1").put("models", models)
         }
-        override fun form(path: String, fields: Map<String, String>): JSONObject {
+        override fun form(path: String, fields: Map<String, String>) = form(path, fields.toList())
+        override fun form(path: String, repeated: List<Pair<String, String>>): JSONObject {
+            repeatedForms.add(repeated)
+            val fields = repeated.toMap()
             forms.add(path to fields.toMap())
             if (brokenForm) throw IOException("Synthetic lost response")
             if (deniedForm) return JSONObject().put("status", "error")
+            if (illegalForm) return JSONObject().put("status", "illegal_params").put("\$sendbernar", JSONObject().put("status", "bad_request"))
             if (missingConfirmation) return JSONObject().put("status", "ok")
             val parts = JSONArray()
-            val count = fields["att_ids"].orEmpty().split(',').count { it.isNotBlank() } + fields["parts"].orEmpty().split(',').count { it.isNotBlank() }
+            val count = repeated.count { (key, value) -> key in listOf("att_ids", "parts") && value.isNotBlank() }
             repeat(count) { parts.put(JSONObject().put("name", "saved.txt").put("hid", "1.${it + 2}").put("type", "text").put("subtype", "plain").put("length", 3)) }
             return JSONObject().put("status", "ok").apply { if (!omitStoredMid) put("storedmid", "saved-mid") }.put("message_id", "saved-message-id")
                 .put("attachment", parts).put("\$sendbernar", JSONObject().put("status", "ok"))
@@ -93,6 +100,30 @@ class ComposeOperationsTest {
     }
     private fun repository(transport: Transport, bytes: ByteArray = byteArrayOf(1, 2, 3)) = MailRepository(account, profile, transport) { bytes }
     private val draft = ComposeDraft(to = "to@example.invalid", subject = "Subject", body = "Text")
+    @Test fun explicitAttachmentParameterRefusalIsNotReportedAsAnUnknownSubmission() {
+        val t = Transport().apply { illegalForm = true }
+        assertThrows(WebMailException::class.java) { repository(t).send(draft, "") }
+        assertEquals(1, t.forms.size)
+    }
+    @Test fun multipleAttachmentsUseRepeatedFormFieldsAndRetainEachExistingPart() {
+        val t = Transport()
+        val saved = repository(t).saveServerDraft(draft.copy(attachments = listOf(
+            OutgoingAttachment("a", "text/plain", 3, uri = "content://synthetic/a"),
+            OutgoingAttachment("b", "text/plain", 3, uri = "content://synthetic/b"),
+            OutgoingAttachment("c", "text/plain", 3, partId = "1.1"),
+            OutgoingAttachment("d", "text/plain", 3, partId = "1.2"))), "")
+        assertEquals(4, saved.attachments.size)
+        val fields = t.repeatedForms.single()
+        assertEquals(listOf("uploaded-id", "uploaded-id"), fields.filter { it.first == "att_ids" }.map { it.second })
+        assertEquals(listOf("1.1", "1.2"), fields.filter { it.first == "parts" }.map { it.second })
+    }
+    @Test fun threadCursorDoesNotSkipNeighboursIncludedBeyondTheRequestedPageWindow() {
+        val t = Transport().apply { threadRows = 12 }
+        val page = repository(t).thread(MailRef("in", "last", "a", "thread-id"), 10)
+        assertEquals(12, page.messages.size)
+        assertEquals(20, page.nextOffset)
+        assertEquals(10, t.requests.single().second.getJSONArray("models").getJSONObject(0).getJSONObject("params").getInt("mcount"))
+    }
     @Test fun sendRefreshesComposerKeyAndUsesTheComposerContext() {
         val t = Transport(); repository(t).send(draft, "Signature")
         assertEquals(listOf("/compose-models", "/compose-models", "/compose-models"), t.requests.map { it.first })
@@ -213,6 +244,19 @@ class ComposeOperationsTest {
         assertEquals(2, repo.saveSignature(0, "Edited", "First").size)
         val remaining = repo.saveSignature(0, null, "<div>Edited</div>")
         assertEquals(0, remaining.single().id); assertEquals("Second", remaining.single().html)
+    }
+    @Test fun signatureEditsPreserveTheAbsenceOfADefaultAndLanguageMetadata() {
+        val t = Transport().apply {
+            signs = JSONArray().put(JSONObject().put("_idx", 0).put("text", "Original").put("isDefault", false)
+                .put("emails", JSONArray().put("a@example.invalid")).put("lang", "en").put("userLang", "ru"))
+        }
+        val repo = repository(t)
+        val added = repo.saveSignature(null, "Temporary"); assertTrue(added.none { it.isDefault })
+        assertEquals("en", t.signs.getJSONObject(0).getString("lang")); assertEquals("ru", t.signs.getJSONObject(0).getString("userLang"))
+        repo.saveSignature(added.single { it.id != 0 }.id, null)
+        assertFalse(t.signs.getJSONObject(0).getBoolean("isDefault"))
+        assertEquals("en", t.signs.getJSONObject(0).getString("lang")); assertEquals("ru", t.signs.getJSONObject(0).getString("userLang"))
+        assertEquals("a@example.invalid", t.signs.getJSONObject(0).getJSONArray("emails").getString(0))
     }
     @Test fun staleSignatureEditorCannotOverwriteChangedServerText() {
         val t = Transport()

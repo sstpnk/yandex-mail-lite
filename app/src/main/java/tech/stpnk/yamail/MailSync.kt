@@ -72,7 +72,7 @@ internal object MailSync {
             override fun enabled() = storage.notifications
             override fun accounts() = storage.accounts()
             override fun state(account: MailAccount) = storage.state(account.id)
-            override fun load(account: MailAccount, previous: NewMailState?) = MailRepository.create(context, account).newMail(previous)
+            override fun load(account: MailAccount, previous: NewMailState?) = MailRepository.create(context, account).newMail(previous) { current() && storage.notifications }
             override fun publish(account: MailAccount, message: MailSummary) = MailSyncJob.notifyMessage(context, account, message)
             override fun save(account: MailAccount, state: NewMailState) = storage.setState(account.id, state)
         }, current).run()

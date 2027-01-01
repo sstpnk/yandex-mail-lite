@@ -66,7 +66,20 @@ data class OutgoingAttachment(val name: String, val type: String, val size: Int,
         fun fromJson(json: JSONObject) = OutgoingAttachment(json.getString("name"), json.getString("type"), json.getInt("size"), json.optString("uri"), json.optString("partId"))
     }
 }
-data class NewMailState(val accountUid: String, val knownIds: List<String>, val newestDate: Long)
+data class NewMailState(val accountUid: String, val knownIds: List<String>, val newestDate: Long,
+                        val boundaryIds: List<String> = emptyList(), val legacyGrouped: Boolean = false) {
+    fun toJson() = JSONObject().put("timeVersion", 3).put("accountUid", accountUid)
+        .put("knownIds", org.json.JSONArray(knownIds)).put("newestDate", newestDate).put("boundaryIds", org.json.JSONArray(boundaryIds))
+    companion object {
+        fun fromJson(json: JSONObject): NewMailState? {
+            val version = json.optInt("timeVersion")
+            if (version !in listOf(2, 3)) return null
+            fun ids(key: String) = json.getJSONArray(key).let { values -> (0 until values.length()).map(values::getString) }
+            return NewMailState(json.getString("accountUid"), ids("knownIds"), json.getLong("newestDate"),
+                if (version == 3) ids("boundaryIds") else emptyList(), version == 2)
+        }
+    }
+}
 enum class MailFlag { READ, IMPORTANT }
 
 data class MailLabel(val id: String, val name: String)
@@ -83,10 +96,19 @@ object MailRules {
         if (previous == null || previous.accountUid != accountUid) return emptyList()
         // A newly arrived message may already be marked read by the server.
         // Arrival detection must not depend on that independently changing flag.
-        return messages.filter { it.ref.mid !in previous.knownIds && it.date >= previous.newestDate }
+        val known = (previous.knownIds + previous.boundaryIds).toHashSet()
+        // A legacy thread ID can point to its Sent copy instead of the Inbox
+        // copy. Preserve the old watermark on upgrade, but don't announce those
+        // historical equal-timestamp copies as fresh arrivals.
+        return messages.filter { it.ref.mid !in known && (it.date > previous.newestDate ||
+            (!previous.legacyGrouped && it.date == previous.newestDate)) }
             .distinctBy { it.ref.mid }
     }
-    fun nextState(accountUid: String, messages: List<MailSummary>, previous: NewMailState?): NewMailState =
-        NewMailState(accountUid, (messages.map { it.ref.mid } + if (previous?.accountUid == accountUid) previous.knownIds else emptyList()).distinct().take(500),
-            maxOf(messages.maxOfOrNull { it.date } ?: 0L, if (previous?.accountUid == accountUid) previous.newestDate else 0L))
+    fun nextState(accountUid: String, messages: List<MailSummary>, previous: NewMailState?): NewMailState {
+        val before = previous?.takeIf { it.accountUid == accountUid }
+        val newest = maxOf(messages.maxOfOrNull { it.date } ?: 0L, before?.newestDate ?: 0L)
+        val boundary = messages.filter { it.date == newest }.map { it.ref.mid } +
+            if (before?.newestDate == newest) before.boundaryIds else emptyList()
+        return NewMailState(accountUid, (messages.map { it.ref.mid } + before?.knownIds.orEmpty()).distinct().take(500), newest, boundary.distinct())
+    }
 }

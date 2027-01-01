@@ -90,12 +90,9 @@ class MailStorage(context: Context) {
 
     fun state(id: String): NewMailState? {
         val json = JSONObject(read("$id:sync") ?: return null)
-        if (json.optInt("timeVersion") != 2) return null
-        val ids = json.getJSONArray("knownIds")
-        return NewMailState(json.getString("accountUid"), (0 until ids.length()).map { ids.getString(it) }, json.getLong("newestDate"))
+        return NewMailState.fromJson(json)
     }
-    fun setState(id: String, state: NewMailState) = write("$id:sync", JSONObject().put("timeVersion", 2).put("accountUid", state.accountUid)
-        .put("knownIds", JSONArray(state.knownIds)).put("newestDate", state.newestDate).toString())
+    fun setState(id: String, state: NewMailState) = write("$id:sync", state.toJson().toString())
     fun signature(id: String): String = read("$id:signature") ?: ""
     fun setSignature(id: String, text: String) = write("$id:signature", text)
 

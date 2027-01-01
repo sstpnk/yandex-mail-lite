@@ -143,9 +143,13 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
 
     fun thread(ref: MailRef, offset: Int = 0): MailPage {
         validateRefs(listOf(ref)); require(ref.threadId.isNotBlank()) { "Идентификатор цепочки отсутствует" }
-        val params = JSONObject().put("first", offset).put("tid", ref.threadId).put("mcount", 30)
+        val pageSize = 10
+        val params = JSONObject().put("first", offset).put("tid", ref.threadId).put("mcount", pageSize)
         return WebMailData.page(model("messages", params) as JSONObject, account.importantLabel, offset)
-            .let { it.copy(messages = it.messages.map { message -> message.copy(ref = message.ref.copy(accountId = account.id, threadId = "")) }) }
+            // Thread pages can include neighbours beyond the requested window.
+            // Advancing by their count skips messages; overlaps are deduplicated by the reader.
+            .let { it.copy(nextOffset = offset + minOf(pageSize, it.messages.size),
+                messages = it.messages.map { message -> message.copy(ref = message.ref.copy(accountId = account.id, threadId = "")) }) }
     }
 
     fun serverDraft(ref: MailRef): ComposeDraft {
@@ -275,8 +279,7 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
         if (id != null && original.none { it.optInt("_idx", -1) == id }) throw WebMailException("Подпись изменилась на сервере. Обновите список.")
         if (id != null && expectedHtml != null && original.first { it.getInt("_idx") == id }.optString("text") != expectedHtml)
             throw WebMailException("Подпись изменилась на сервере. Обновите список перед сохранением.")
-        fun editable(row: JSONObject) = JSONObject().put("_idx", row.getInt("_idx")).put("text", row.optString("text"))
-            .put("emails", row.optJSONArray("emails") ?: JSONArray()).put("isDefault", row.optBoolean("isDefault"))
+        fun editable(row: JSONObject) = JSONObject(row.toString())
         val rows = original.map(::editable).toMutableList()
         val html = text?.let(WebMailData::html)
         if (id != null) {
@@ -284,7 +287,8 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
             if (html == null) rows.removeAt(position) else rows[position].put("text", html)
         } else if (html != null) rows.add(JSONObject().put("_idx", (original.maxOfOrNull { it.getInt("_idx") } ?: -1) + 1)
             .put("emails", JSONArray()).put("isDefault", rows.isEmpty()).put("text", html))
-        if (rows.isNotEmpty() && rows.none { it.optBoolean("isDefault") }) rows.first().put("isDefault", true)
+        if (rows.isNotEmpty() && original.any { it.optBoolean("isDefault") } && rows.none { it.optBoolean("isDefault") })
+            rows.first().put("isDefault", true)
         val params = JSONObject().put("list", "signs").put("params", JSONObject().put("signs", JSONArray(rows)).toString())
         model("settingsUpdate", params)
         val refreshed = signatureRows().objects()
@@ -335,9 +339,30 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
             MailWebOrigin.encode(part.partId) + "&ids=" + MailWebOrigin.encode(ref.mid) + "&name=" + MailWebOrigin.encode(part.name))
     }
 
-    fun newMail(previous: NewMailState?): Pair<NewMailState, List<MailSummary>> {
-        val messages = messages("INBOX").messages
-        return MailRules.nextState(account.webUid, messages, previous) to MailRules.newMessages(previous, account.webUid, messages)
+    fun newMail(previous: NewMailState?, current: () -> Boolean = { true }): Pair<NewMailState, List<MailSummary>> {
+        val before = previous?.takeIf { it.accountUid == account.webUid }
+        val found = linkedMapOf<String, MailSummary>()
+        var offset = 0
+        var boundaryTime = before?.newestDate
+        fun checkActive() {
+            if (!current() || Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Проверка почты прервана")
+        }
+        while (true) {
+            checkActive()
+            // Thread summaries hide multiple arrivals in the same conversation.
+            val page = messages("INBOX", offset, threaded = false)
+            checkActive()
+            val added = page.messages.count { found.putIfAbsent(it.ref.mid, it) == null }
+            if (boundaryTime == null) boundaryTime = page.messages.maxOfOrNull { it.date } ?: 0L
+            // First connection records a baseline, never replays the mailbox.
+            // Equal timestamps must be scanned completely before stopping.
+            if (!page.hasMore || page.messages.any { it.date < boundaryTime!! }) break
+            if (page.nextOffset <= offset || added == 0)
+                throw WebMailException("Сервер не продолжил список писем. Проверка будет повторена без потери позиции.")
+            offset = page.nextOffset
+        }
+        val messages = found.values.toList()
+        return MailRules.nextState(account.webUid, messages, before) to MailRules.newMessages(before, account.webUid, messages)
     }
 
     fun send(draft: ComposeDraft, signature: String, beforeSubmit: () -> Unit = {}) { submit(draft, signature, false, beforeSubmit) }
@@ -373,7 +398,7 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
             "from_mailbox" to account.email, "from_name" to "", "message_id" to messageId,
             "send" to html, "ttype" to "html",
             "nosend" to if (save) "yes" else "", "save_symbol" to "draft", "overwrite" to draft.serverMid, "store_fid" to "", "parts_json" to "",
-            "att_ids" to uploaded.joinToString(","), "parts" to draft.attachments.filter { it.uri.isBlank() && it.partId.isNotBlank() }.joinToString(",") { it.partId },
+            "att_ids" to "", "parts" to "",
             "withUpdatedUndoAndDelayedErrorHandling" to "yes",
             "send_time" to if (draft.sendAt == 0L) "" else draft.sendAt.toString(),
             "remind_period" to if (draft.replyReminderAt == 0L) "" else ((draft.replyReminderAt - System.currentTimeMillis()) / 1000).coerceAtLeast(1).toString(),
@@ -384,11 +409,20 @@ class MailRepository(private val account: MailAccount, private val profile: WebP
         require(draft.sendAt == 0L || draft.sendAt > System.currentTimeMillis()) { "Время отправки уже наступило. Выберите новое время." }
         require(draft.replyReminderAt == 0L || draft.replyReminderAt > System.currentTimeMillis() + 1000) { "Время напоминания уже наступило. Выберите новое время." }
         beforeSubmit()
-        val response = try { transport.form(profile.value(if (save) "savePath" else "sendPath"), fields) }
+        val formFields = fields.flatMap { (key, value) ->
+            val values = when (key) {
+                "att_ids" -> uploaded
+                "parts" -> draft.attachments.filter { it.uri.isBlank() && it.partId.isNotBlank() }.map { it.partId }
+                else -> emptyList()
+            }
+            if (values.isEmpty()) listOf(key to value) else values.map { key to it }
+        }
+        val response = try { transport.form(profile.value(if (save) "savePath" else "sendPath"), formFields) }
             catch (error: WebSessionRequiredException) { throw error }
             catch (_: java.io.IOException) { throw MailSubmissionUncertainException() }
         val deliveryStatus = response.optJSONObject("\$sendbernar")?.optString("status")
-        if (response.optString("status") == "error" || deliveryStatus == "error") throw WebMailException("Сервер отклонил письмо. Проверьте получателей и параметры письма.")
+        if (response.optString("status") in setOf("error", "illegal_params") || deliveryStatus in setOf("error", "bad_request"))
+            throw WebMailException("Сервер отклонил письмо. Проверьте получателей и вложения.")
         // A send acknowledgement does not have to contain a stored draft ID.
         // Immediate sends and saved/delayed messages have different response shapes.
         val confirmed = response.optString("status") == "ok" && deliveryStatus == "ok"
@@ -441,8 +475,11 @@ object WebMailData {
         val preview = attachments.firstOrNull { it.optString("preview_url").isNotBlank() }
             ?: attachments.firstOrNull { it.optString("mime_type").startsWith("image/") && it.optLong("size") in 1..2 * 1024 * 1024 }
         val threadId = if (data.optInt("count", 1) > 1 || data.optString("mid").startsWith("t")) data.optString("tid").ifBlank { data.getString("mid") }.removePrefix("t") else ""
+        val baseSubject = data.optString("subject").ifBlank { "Без темы" }
+        val prefix = data.optString("subject_prefix").trim()
+        val subject = if (threadId.isBlank() && prefix.isNotBlank() && !baseSubject.startsWith(prefix, true)) "$prefix $baseSubject" else baseSubject
         return MailSummary(MailRef(data.getString("fid"), data.optString("last_mid").ifBlank { data.getString("mid") }, threadId = threadId),
-            name, data.optString("subject").ifBlank { "Без темы" },
+            name, subject,
             data.optJSONObject("date")?.optLong("timestamp") ?: 0L,
             data.optInt("new") > 0, importantLabel.isNotBlank() && labels != null && (0 until labels.length()).any { labels.optString(it) == importantLabel },
             attachments.isNotEmpty(), data.optString("firstline"), data.optInt("count", 1), email,
@@ -457,12 +494,21 @@ object WebMailData {
         val parts = data.optJSONArray("body")?.objects() ?: emptyList()
         val html = parts.filter { it.optString("subtype") == "html" }.joinToString("\n") { it.optString("content") }.ifBlank { null }
         val text = parts.filter { it.optString("subtype") == "plain" }.joinToString("\n") { it.optString("content") }
+            .ifBlank { html?.let(::plainText).orEmpty() }
         val info = data.optJSONObject("info") ?: message
         val attachments = data.optJSONArray("attachment")?.objects()?.mapIndexed { i, part ->
             MailAttachment(i, listOf("disposition_filename", "name", "filename").map { part.optString(it) }.firstOrNull { it.isNotBlank() } ?: "attachment",
                 part.optString("type", "application") + "/" + part.optString("subtype", "octet-stream"), part.optInt("size"), part.getString("hid"))
         } ?: emptyList()
         return MailBody(summary(message, importantLabel), address(info, "to"), address(info, "cc"), text, html, attachments, info.optString("message-id"))
+    }
+    private fun plainText(html: String): String {
+        val document = org.jsoup.Jsoup.parse(html)
+        document.select("script,style,noscript").remove()
+        document.select("br").forEach { it.replaceWith(org.jsoup.nodes.TextNode("\n")) }
+        document.select("p,div,li,blockquote,tr,pre,h1,h2,h3,h4,h5,h6").forEach { it.appendChild(org.jsoup.nodes.TextNode("\n")) }
+        return document.wholeText().replace("\r", "").lineSequence().joinToString("\n") { it.trim() }
+            .trim().replace(Regex("\n{3,}"), "\n\n")
     }
     fun html(text: String): String = "<div>" + text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         .replace("\"", "&quot;").replace("\n", "<br>") + "</div>"

@@ -207,7 +207,29 @@ class WebMailRepositoryTest {
         val body = JSONObject().put("body", JSONArray().put(JSONObject().put("subtype", "html").put("content", "<p>Hello</p>")))
             .put("attachment", JSONArray().put(JSONObject().put("hid", "1.2").put("filename", "file.pdf").put("type", "application").put("subtype", "pdf").put("size", 20)))
         val result = WebMailData.body(message, body, "")
-        assertEquals("<p>Hello</p>", result.html); assertEquals("", result.text)
+        assertEquals("<p>Hello</p>", result.html); assertEquals("Hello", result.text)
         assertEquals("1.2", result.attachments.single().partId); assertEquals("application/pdf", result.attachments.single().type)
+    }
+    @Test fun individualReplySubjectsKeepServerPrefixesWithoutDuplicatingThemOrChangingThreadTitles() {
+        fun summary(subject: String, prefix: String, thread: Boolean = false) = WebMailData.summary(JSONObject()
+            .put("mid", if (thread) "t123" else "123").put("fid", "in").put("count", if (thread) 2 else 1)
+            .put("subject", subject).put("subject_prefix", prefix), "")
+        assertEquals("Re: Subject", summary("Subject", "Re:").subject)
+        assertEquals("Re: Subject", summary("Re: Subject", "Re:").subject)
+        assertEquals("Fwd: Subject", summary("Subject", "Fwd:").subject)
+        assertEquals("Subject", summary("Subject", "Re:", thread = true).subject)
+    }
+    @Test fun htmlOnlyMailHasReadableTextForRepliesAndForwarding() {
+        val html = "<p>First<br>Second</p><p>Third</p><script>hidden()</script><style>.secret{}</style>"
+        val result = WebMailData.body(JSONObject().put("mid", "id").put("fid", "in"), JSONObject().put("body", JSONArray()
+            .put(JSONObject().put("subtype", "html").put("content", html))), "")
+        assertEquals("First\nSecond\nThird", result.text)
+        assertEquals(html, result.html)
+    }
+    @Test fun explicitPlainPartTakesPriorityOverGeneratedHtmlText() {
+        val result = WebMailData.body(JSONObject().put("mid", "id").put("fid", "in"), JSONObject().put("body", JSONArray()
+            .put(JSONObject().put("subtype", "html").put("content", "<p>HTML</p>"))
+            .put(JSONObject().put("subtype", "plain").put("content", "Original plain text"))), "")
+        assertEquals("Original plain text", result.text)
     }
 }
